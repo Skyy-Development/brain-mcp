@@ -118,21 +118,6 @@ function getStoredCodeHead(db: DatabaseSync, repoKey: string): string | undefine
   return row?.value?.trim() || undefined;
 }
 
-function readLocalGitHead(repoDir: string): string | undefined {
-  try {
-    const out = execFileSync("git", ["rev-parse", "HEAD"], {
-      cwd: repoDir,
-      encoding: "utf8",
-      timeout: 2_000,
-      stdio: ["ignore", "pipe", "pipe"],
-      windowsHide: true,
-    }).trim();
-    return FULL_SHA_RE.test(out) ? out.toLowerCase() : undefined;
-  } catch {
-    return undefined;
-  }
-}
-
 function resolveLocalGitRefSha(repoDir: string, ref: string): string {
   const clean = ref.trim();
   if (!clean || clean.startsWith("-") || /[\0\r\n]/.test(clean)) {
@@ -166,7 +151,7 @@ function readLocalGitFileAtSha(
 ): string {
   let buf: Buffer;
   try {
-    buf = execFileSync("git", ["show", `${sha}:${relPath}`], {
+    buf = execFileSync("git", ["show", `${sha}:./${relPath}`], {
       cwd: repoDir,
       maxBuffer: MAX_READ_BYTES + 65_536,
       timeout: 10_000,
@@ -392,10 +377,12 @@ export async function listRepoFiles(
   const gh = ghFromArg ?? (resolvedKey ? parseGitHubRepo(resolvedKey) : null);
   const storedHead = resolvedKey ? getStoredCodeHead(db, resolvedKey)?.toLowerCase() : undefined;
 
+  const isLocal = Boolean(resolvedKey && path.isAbsolute(resolvedKey));
   const canUseHeadCache =
     !requestedRef ||
     Boolean(
-      storedHead &&
+      !isLocal &&
+        storedHead &&
         FULL_SHA_RE.test(requestedRef) &&
         requestedRef.toLowerCase() === storedHead,
     );
@@ -436,21 +423,16 @@ export async function listRepoFiles(
       const countRow = (
         likePrefix
           ? db
-              .prepare("SELECT COUNT(*) AS cnt FROM code_files WHERE repo_root = ? AND rel_path LIKE ? ESCAPE '\\'")
+              .prepare("SELECT COUNT(*) AS cnt, COUNT(commit_sha) AS pinned FROM code_files WHERE repo_root = ? AND rel_path LIKE ? ESCAPE '\\'")
               .get(resolvedKey, likePrefix)
-          : db.prepare("SELECT COUNT(*) AS cnt FROM code_files WHERE repo_root = ?").get(resolvedKey)
-      ) as { cnt: number };
+          : db.prepare("SELECT COUNT(*) AS cnt, COUNT(commit_sha) AS pinned FROM code_files WHERE repo_root = ?").get(resolvedKey)
+      ) as { cnt: number; pinned: number };
 
       const rowSha = slice.find((r) => r.commit_sha)?.commit_sha?.trim().toLowerCase() ?? null;
-      const localSha =
-        !gh && !storedHead && !rowSha && fs.existsSync(resolvedKey) && fs.statSync(resolvedKey).isDirectory()
-          ? (readLocalGitHead(resolvedKey) ?? null)
-          : null;
-
       return {
         repoRoot: resolvedKey,
         source: "cache",
-        commitSha: storedHead ?? rowSha ?? localSha,
+        commitSha: isLocal && countRow.pinned < countRow.cnt ? "working-tree" : storedHead ?? rowSha,
         ref: requestedRef,
         files: slice.map((r) => ({
           path: r.rel_path,
@@ -484,7 +466,7 @@ export async function listRepoFiles(
   }
 
   // Local Git repo tree at explicit ref
-  if (resolvedKey && fs.existsSync(resolvedKey) && fs.statSync(resolvedKey).isDirectory()) {
+  if (resolvedKey && isLocal && fs.existsSync(resolvedKey) && fs.statSync(resolvedKey).isDirectory()) {
     const targetRef = requestedRef ?? "HEAD";
     const resolvedSha = resolveLocalGitRefSha(resolvedKey, targetRef);
     const listed = listLocalGitFilesAtSha(resolvedKey, resolvedSha, prefix, limit);
@@ -701,28 +683,17 @@ export async function readRepoFile(
         }
       }
     }
-  } else if (repoKey && fs.existsSync(repoKey) && fs.statSync(repoKey).isDirectory()) {
+  } else if (repoKey && path.isAbsolute(repoKey) && fs.existsSync(repoKey) && fs.statSync(repoKey).isDirectory()) {
     // Case B — Local Git / Disk repository
     if (requestedRef) {
       const resolvedSha = resolveLocalGitRefSha(repoKey, requestedRef);
-      const revRow = db
-        .prepare(
-          "SELECT content FROM code_file_revs WHERE repo_root = ? AND LOWER(commit_sha) = ? AND rel_path = ? LIMIT 1",
-        )
-        .get(repoKey, resolvedSha, relPath) as { content: string } | undefined;
-
-      if (revRow) {
-        rawContent = revRow.content;
-        source = "cache";
-        commitSha = resolvedSha;
-        resolvedRef = requestedRef;
-      } else {
-        rawContent = readLocalGitFileAtSha(repoKey, resolvedSha, relPath, requestedRef);
-        source = "git";
-        commitSha = resolvedSha;
-        resolvedRef = requestedRef;
-        cacheFileRev(vdb, repoKey, resolvedSha, relPath, rawContent);
-      }
+      // Older local indexes sometimes cached uncommitted changes under
+      // HEAD. For an explicit local ref always consult the Git object.
+      rawContent = readLocalGitFileAtSha(repoKey, resolvedSha, relPath, requestedRef);
+      source = "git";
+      commitSha = resolvedSha;
+      resolvedRef = requestedRef;
+      cacheFileRev(vdb, repoKey, resolvedSha, relPath, rawContent);
     } else {
       const headRow = db
         .prepare("SELECT content, commit_sha FROM code_files WHERE repo_root = ? AND rel_path = ? LIMIT 1")
@@ -731,11 +702,7 @@ export async function readRepoFile(
       if (headRow?.content !== null && headRow?.content !== undefined) {
         rawContent = headRow.content;
         source = "cache";
-        commitSha =
-          headRow.commit_sha?.trim().toLowerCase() ||
-          getStoredCodeHead(db, repoKey)?.toLowerCase() ||
-          readLocalGitHead(repoKey) ||
-          "working-tree";
+        commitSha = headRow.commit_sha?.trim().toLowerCase() || "working-tree";
       } else {
         const resolvedRoot = fs.realpathSync(repoKey);
         const candidate = path.resolve(resolvedRoot, relPath);
@@ -760,9 +727,9 @@ export async function readRepoFile(
         }
         rawContent = buf.toString("utf8");
         source = "disk";
-        const detectedHead = getStoredCodeHead(db, repoKey)?.toLowerCase() || readLocalGitHead(repoKey);
-        commitSha = detectedHead || "working-tree";
-        cacheHeadFile(vdb, repoKey, detectedHead ?? null, relPath, rawContent);
+        commitSha = "working-tree";
+        // Only the indexer writes local code_files. A read has not
+        // extracted symbols or dependencies and cannot mark the hash indexed.
       }
     }
   } else if (repoKey) {
@@ -893,6 +860,7 @@ export function grepRepoFiles(
   const resolveRowSha = (r: { repo_root: string; commit_sha: string | null }): string | null => {
     const own = r.commit_sha?.trim().toLowerCase();
     if (own) return own;
+    if (path.isAbsolute(r.repo_root)) return null;
     if (!headCache.has(r.repo_root)) {
       headCache.set(r.repo_root, getStoredCodeHead(db, r.repo_root)?.toLowerCase() ?? null);
     }
@@ -1197,6 +1165,19 @@ export function listWorkbenchItems(
   return rows.map(mapWorkbenchRow);
 }
 
+// A valid item name can also be another item's generated ID (e.g. "wb-demo").
+function findActiveWorkbenchItem(
+  db: DatabaseSync,
+  opts: { id?: string; name?: string },
+): RawWorkbenchRow | undefined {
+  const id = opts.id?.trim();
+  const name = opts.name?.trim();
+  if (!id && !name) throw new Error("Workbench item requires id or name.");
+  return db
+    .prepare(`SELECT * FROM agent_workbench WHERE status = 'active' AND ${id ? "id" : "name"} = ?`)
+    .get(id || slugify(name!, 64)) as RawWorkbenchRow | undefined;
+}
+
 export function getWorkbenchItem(
   db: DatabaseSync,
   opts: { id?: string; name?: string; startLine?: number; endLine?: number; maxTokens?: number },
@@ -1204,21 +1185,9 @@ export function getWorkbenchItem(
   record: WorkbenchItemRecord;
   slice: ReturnType<typeof formatLineSlice>;
 } {
-  const key = (opts.id ?? opts.name ?? "").trim();
-  if (!key) {
-    throw new Error(`get_published requires id or name.`);
-  }
-  const slug = slugify(key, 64);
-  const row = db
-    .prepare(
-      `SELECT * FROM agent_workbench
-       WHERE status = 'active' AND (id = ? OR name = ? OR name = ?)
-       LIMIT 1`,
-    )
-    .get(key, key, slug) as RawWorkbenchRow | undefined;
-
+  const row = findActiveWorkbenchItem(db, opts);
   if (!row) {
-    throw new Error(`Published workbench item not found: "${key}".`);
+    throw new Error(`Published workbench item not found: "${opts.id || opts.name}".`);
   }
   const record = mapWorkbenchRow(row);
   const slice = formatLineSlice(record.content, {
@@ -1234,15 +1203,9 @@ export function deleteWorkbenchItem(
   vaultRoot: string,
   opts: { id?: string; name?: string },
 ): { archived: boolean; id: string | null; name: string | null } {
-  const key = (opts.id ?? opts.name ?? "").trim();
-  if (!key) throw new Error(`delete_published requires id or name.`);
-  const slug = slugify(key, 64);
-
   let found: { id: string; name: string } | undefined;
   vdb.withTransaction(() => {
-    found = vdb.db
-      .prepare("SELECT id, name FROM agent_workbench WHERE status = 'active' AND (id = ? OR name = ? OR name = ?) LIMIT 1")
-      .get(key, key, slug) as { id: string; name: string } | undefined;
+    found = findActiveWorkbenchItem(vdb.db, opts);
     if (found) {
       vdb.db
         .prepare("UPDATE agent_workbench SET status = 'archived', updated_at = ? WHERE id = ?")

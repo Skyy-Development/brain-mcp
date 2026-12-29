@@ -52,7 +52,19 @@ export function registerCognitionToolPack(ctx: ToolPackContext): void {
               );
             }
           }
-          return { content: [{ type: "text", text: lines.join("\n") }] };
+          const topSynapses = st.topSynapses.slice(0, 8).map(
+            ({ noteA, noteB, weight, coActivations, promoted }) => ({ noteA, noteB, weight, coActivations, promoted }),
+          );
+          return {
+            content: [{ type: "text", text: lines.join("\n") }],
+            structuredContent: {
+              truncated: topSynapses.length < st.topSynapses.length,
+              data: {
+                action: args.action, generation: st.generation, lastSleepAt: st.lastSleepAt,
+                tiers: st.tiers, totalSynapses: st.totalSynapses, clusterCount: st.clusters.length, topSynapses,
+              },
+            },
+          };
         }
 
         if (args.action === "consolidate") {
@@ -67,26 +79,42 @@ export function registerCognitionToolPack(ctx: ToolPackContext): void {
               (c) => `- cluster:${c.label} (${c.noteIds.length} notes, avg_ret:${Math.round(c.avgRetention * 100)}%) [${c.noteIds.slice(0, 4).join(", ")}]`,
             ),
           ];
-          return { content: [{ type: "text", text: lines.join("\n") }] };
+          const clusters = res.clusters.slice(0, 8).map(({ clusterId, noteIds, avgRetention }) => ({
+            clusterId, count: noteIds.length, avgRetention,
+          }));
+          return {
+            content: [{ type: "text", text: lines.join("\n") }],
+            structuredContent: {
+              truncated: clusters.length < res.clusters.length || res.clusters.some((c) => c.noteIds.length > 4),
+              data: {
+                action: args.action, generation: res.generation, notesEvaluated: res.notesEvaluated,
+                synapsesActive: res.synapsesActive, synapsesPruned: res.synapsesPruned,
+                synapsesPromoted: res.synapsesPromoted, tiers: res.tiers, clusterCount: res.clustersFound, clusters,
+              },
+            },
+          };
         }
 
         if (args.action === "clusters") {
           const st = engine.getEvolutionStatus();
-          if (st.clusters.length === 0) {
-            const res = engine.evolve({ trigger: "clusters_init" });
-            const lines = [
-              `CLUSTERS (${res.clusters.length}) GEN:${res.generation}`,
-              ...res.clusters.map(
-                (c) => `- ${c.label} (${c.noteIds.length} notes, ret:${Math.round(c.avgRetention * 100)}%): ${c.noteIds.map((id) => `[${id}]`).join(" ")}`,
-              ),
-            ];
-            return { content: [{ type: "text", text: lines.join("\n") }] };
-          }
+          const initial = st.clusters.length ? null : engine.evolve({ trigger: "clusters_init" });
+          const generation = initial?.generation ?? st.generation;
+          const all = initial
+            ? initial.clusters.map((c) => ({ clusterId: c.clusterId, count: c.noteIds.length }))
+            : st.clusters;
+          const clusters = all.slice(0, args.limit ?? 25);
           const lines = [
-            `CLUSTERS (${st.clusters.length}) GEN:${st.generation}`,
-            ...st.clusters.map((c) => `- ${c.clusterId}: ${c.count} notes`),
+            `CLUSTERS (${all.length}) GEN:${generation}`,
+            ...clusters.map((c) => `- ${c.clusterId}: ${c.count} notes`),
           ];
-          return { content: [{ type: "text", text: lines.join("\n") }] };
+          return {
+            content: [{ type: "text", text: lines.join("\n") }],
+            structuredContent: {
+              status: all.length ? "ok" : "no_match",
+              truncated: clusters.length < all.length,
+              data: { action: args.action, generation, clusterCount: all.length, clusters },
+            },
+          };
         }
 
         // action === "activate": 2-hop associative spreading activation
@@ -101,33 +129,36 @@ export function registerCognitionToolPack(ctx: ToolPackContext): void {
           seeds.push(...found.hits.map((h) => h.note.id));
         }
         seeds = Array.from(new Set(seeds));
-        if (seeds.length === 0) {
-          if (args.query?.trim()) {
-            return {
-              content: [{ type: "text", text: `NO_MATCH | ACTIVATION q="${args.query}" | 0 matching seed notes.` }],
-            };
-          }
+        if (!seeds.length && !args.query?.trim()) {
           throw new Error(`vault_evolve(action="activate") requires id or query.`);
         }
-        const hits = engine.spreadActivate(seeds, {
+        const hits = seeds.length ? engine.spreadActivate(seeds, {
           hops: args.hops === 1 ? 1 : 2,
-          limit: args.limit ?? 10,
+          limit: 25,
           project: args.project,
           allowCrossProject: args.allow_cross_project,
-        });
-        if (hits.length === 0) {
-          return {
-            content: [{ type: "text", text: `NO_MATCH | ACTIVATION seeds:[${seeds.join(",")}] | activated:0` }],
-          };
-        }
-        const lines = [
-          `ACTIVATION seeds:[${seeds.join(",")}] | activated:${hits.length}`,
-          ...hits.map(
+        }) : [];
+        const shown = hits.slice(0, args.limit ?? 10);
+        const lines = shown.length ? [
+          `ACTIVATION seeds:[${seeds.join(",")}] | activated:${shown.length}`,
+          ...shown.map(
             (h, idx) =>
               `${idx + 1}. [${h.noteId}] ${h.title} (${h.tier}|act:${h.activation}|hop:${h.hop}|${h.via})\n   tldr: ${h.tldr}`,
           ),
-        ];
-        return { content: [{ type: "text", text: lines.join("\n") }] };
+        ] : [seeds.length
+          ? `NO_MATCH | ACTIVATION seeds:[${seeds.join(",")}] | activated:0`
+          : `NO_MATCH | ACTIVATION q="${args.query}" | 0 matching seed notes.`];
+        return {
+          content: [{ type: "text", text: lines.join("\n") }],
+          structuredContent: {
+            status: shown.length ? "ok" : "no_match",
+            truncated: shown.length < hits.length,
+            data: {
+              action: args.action, seedIds: seeds,
+              hits: shown.map(({ noteId, activation, tier, hop, via }) => ({ noteId, activation, tier, hop, via })),
+            },
+          },
+        };
       });
     },
   );

@@ -1,4 +1,4 @@
-import http, { type IncomingMessage, type ServerResponse } from "node:http";
+import http, { type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import type { VaultEngine } from "../store/engine.js";
@@ -6,45 +6,10 @@ import { collectRefreshRequests } from "../store/verifier.js";
 import { startVaultWatcher, type WatcherHandle } from "../store/watcher.js";
 import { handleWebStudioRoute, VaultEventHub } from "../web/routes.js";
 import { McpAuthController, type HttpAuthConfig } from "./auth.js";
+import { PayloadTooLargeError, readRawBody } from "./http-body.js";
 import { createVaultMcpServer, formatActivityLog, type VaultActivityEvent } from "./server.js";
 
 const MAX_BODY_BYTES = 5 * 1024 * 1024; // 5 MiB
-
-function readJsonBody(req: IncomingMessage): Promise<unknown> {
-  return new Promise((resolve, reject) => {
-    const chunks: Buffer[] = [];
-    let total = 0;
-
-    req.on("data", (chunk: Buffer) => {
-      total += chunk.length;
-      if (total > MAX_BODY_BYTES) {
-        reject(new Error("Request body exceeds 5 MiB limit"));
-        req.destroy();
-        return;
-      }
-      chunks.push(chunk);
-    });
-
-    req.on("end", () => {
-      if (chunks.length === 0) {
-        resolve(undefined);
-        return;
-      }
-      const raw = Buffer.concat(chunks).toString("utf8").trim();
-      if (!raw) {
-        resolve(undefined);
-        return;
-      }
-      try {
-        resolve(JSON.parse(raw));
-      } catch (err) {
-        reject(err);
-      }
-    });
-
-    req.on("error", reject);
-  });
-}
 
 function sendJson(res: ServerResponse, status: number, payload: unknown): void {
   const body = JSON.stringify(payload);
@@ -79,8 +44,9 @@ export async function startHttpMcpServer(
   },
 ): Promise<HttpMcpHandle> {
   const host = opts?.host ?? engine.config.httpHost;
+  const urlHost = host.includes(":") ? `[${host}]` : host;
   const port = opts?.port ?? engine.config.httpPort;
-  const watch = opts?.watch ?? true;
+  const watch = opts?.watch ?? (process.env.VAULT_WATCH !== "false");
   const auth = new McpAuthController(opts?.auth);
   const logActivity = opts?.logActivity ?? false;
   const hub = new VaultEventHub();
@@ -115,7 +81,7 @@ export async function startHttpMcpServer(
 
   const httpServer = http.createServer(async (req, res) => {
     try {
-      const reqUrl = new URL(req.url ?? "/", `http://${host}`);
+      const reqUrl = new URL(req.url ?? "/", `http://${urlHost}`);
 
       // Hardened security headers on every response (blocks clickjacking & MIME sniffing)
       res.setHeader("x-content-type-options", "nosniff");
@@ -218,11 +184,14 @@ export async function startHttpMcpServer(
           const reqStart = performance.now();
           let parsedBody: unknown;
           try {
-            parsedBody = await readJsonBody(req);
-          } catch {
-            sendJson(res, 400, {
+            parsedBody = JSON.parse(await readRawBody(req, MAX_BODY_BYTES));
+          } catch (err) {
+            const oversized = err instanceof PayloadTooLargeError;
+            sendJson(res, oversized ? 413 : 400, {
               jsonrpc: "2.0",
-              error: { code: -32700, message: "Invalid JSON payload" },
+              error: oversized
+                ? { code: -32000, message: err.message }
+                : { code: -32700, message: "Invalid JSON payload" },
               id: null,
             });
             return;
@@ -274,7 +243,6 @@ export async function startHttpMcpServer(
             }
           });
           res.on("close", () => {
-            void transport.close();
             void mcpServer.close();
           });
 
@@ -318,6 +286,10 @@ export async function startHttpMcpServer(
       sendJson(res, 404, { error: "Not found. Open / for 3D Studio, POST /mcp, or GET /health." });
     } catch (err) {
       if (!res.headersSent) {
+        if (err instanceof PayloadTooLargeError) {
+          sendJson(res, 413, { error: "invalid_request", error_description: err.message });
+          return;
+        }
         sendJson(res, 500, {
           jsonrpc: "2.0",
           error: {
@@ -336,11 +308,14 @@ export async function startHttpMcpServer(
       httpServer.off("error", reject);
       resolve();
     });
+  }).catch(async (err) => {
+    await watcher?.close();
+    throw err;
   });
 
   const addr = httpServer.address() as AddressInfo;
   const boundPort = addr.port;
-  const url = `http://${host}:${boundPort}/mcp`;
+  const url = `http://${urlHost}:${boundPort}/mcp`;
 
   return {
     server: httpServer,
@@ -348,9 +323,9 @@ export async function startHttpMcpServer(
     port: boundPort,
     host,
     async close() {
+      const closed = new Promise<void>((resolve) => httpServer.close(() => resolve()));
       hub.closeAll();
-      await watcher?.close();
-      await new Promise<void>((resolve) => httpServer.close(() => resolve()));
+      await Promise.all([closed, watcher?.close()]);
     },
   };
 }

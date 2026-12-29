@@ -59,6 +59,18 @@ export function registerCrawlToolPack(ctx: ToolPackContext): void {
         });
         return {
           content: [{ type: "text", text: res.text }],
+          structuredContent: {
+            status: res.visited.length ? "ok" : "no_match",
+            truncated: res.truncated,
+            tokensServed: res.tokensServed,
+            data: {
+              strategy: res.strategy,
+              seedIds: res.seedIds,
+              visitedIds: res.trace.visitedIds,
+              frontierIds: res.trace.frontierIds,
+              edgesEvaluated: res.edgesEvaluated,
+            },
+          },
           _crawl: res.trace,
         };
       });

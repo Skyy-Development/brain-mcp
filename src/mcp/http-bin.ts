@@ -12,7 +12,7 @@ startHttpMcpServer(engine, { logActivity: true })
         "┌──────────────────────────────────────────────────────────────────────┐",
         "│  AI BRAIN · MCP VAULT DAEMON (Streamable HTTP)                       │",
         `│  Endpoint : ${handle.url.padEnd(56)} │`,
-        `│  Health   : ${`http://${handle.host}:${handle.port}/health`.padEnd(56)} │`,
+        `│  Health   : ${new URL("/health", handle.url).href.padEnd(56)} │`,
         `│  Vault    : ${engine.config.vaultRoot.slice(0, 56).padEnd(56)} │`,
         "└──────────────────────────────────────────────────────────────────────┘",
         "",

@@ -1,5 +1,8 @@
 import crypto from "node:crypto";
 import type { IncomingMessage, ServerResponse } from "node:http";
+import { readRawBody } from "./http-body.js";
+
+const MAX_OAUTH_BODY_BYTES = 64 * 1024;
 
 export interface HttpAuthConfig {
   apiKey?: string;
@@ -61,24 +64,6 @@ function sendHtml(res: ServerResponse, status: number, html: string) {
   res.end(html);
 }
 
-function readRawBody(req: IncomingMessage, maxBytes = 64 * 1024): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const chunks: Buffer[] = [];
-    let size = 0;
-    req.on("data", (c: Buffer) => {
-      size += c.length;
-      if (size > maxBytes) {
-        reject(new Error("Body too large"));
-        req.destroy();
-        return;
-      }
-      chunks.push(c);
-    });
-    req.on("end", () => resolve(Buffer.concat(chunks).toString("utf8")));
-    req.on("error", reject);
-  });
-}
-
 /**
  * Spec-compliant Bearer + OAuth 2.1 (PKCE S256 + Refresh Tokens + Dynamic Client
  * Registration + RFC 9728/8414 discovery) for ChatGPT Cloud and remote MCP clients.
@@ -93,10 +78,11 @@ export class McpAuthController {
     const publicUrl = (cfg?.publicUrl ?? process.env.VAULT_PUBLIC_URL ?? "").replace(/\/+$/, "") || undefined;
     const apiKey = cfg?.apiKey ?? process.env.VAULT_API_KEY ?? undefined;
     const adminPassword = cfg?.adminPassword ?? process.env.VAULT_ADMIN_PASSWORD ?? undefined;
+    // Compose supplies an empty value when the optional secret is unset.
     const oauthSecret =
-      cfg?.oauthSecret ??
-      process.env.VAULT_OAUTH_SECRET ??
-      crypto.createHash("sha256").update(adminPassword ?? apiKey ?? crypto.randomBytes(32)).digest("hex");
+      cfg?.oauthSecret ||
+      process.env.VAULT_OAUTH_SECRET ||
+      crypto.createHash("sha256").update(adminPassword || apiKey || crypto.randomBytes(32)).digest("hex");
 
     this.cfg = { apiKey, publicUrl, adminPassword, oauthSecret };
   }
@@ -280,8 +266,9 @@ export class McpAuthController {
 
     // RFC 7591 Dynamic Client Registration (required by ChatGPT Cloud)
     if (url.pathname === "/oauth/register" && req.method === "POST") {
+      const raw = await readRawBody(req, MAX_OAUTH_BODY_BYTES);
       try {
-        const body = JSON.parse(await readRawBody(req)) as {
+        const body = JSON.parse(raw) as {
           redirect_uris?: string[];
           client_name?: string;
         };
@@ -358,7 +345,7 @@ button{background:#238636;color:#fff;border:0;cursor:pointer;font-weight:bold}</
         this.sendTooManyRequests(res, retrySec);
         return true;
       }
-      const form = new URLSearchParams(await readRawBody(req));
+      const form = new URLSearchParams(await readRawBody(req, MAX_OAUTH_BODY_BYTES));
       const password = form.get("password") ?? "";
       const clientId = form.get("client_id") ?? "";
       const redirectUri = form.get("redirect_uri") ?? "";
@@ -398,11 +385,17 @@ button{background:#238636;color:#fff;border:0;cursor:pointer;font-weight:bold}</
     }
 
     if (url.pathname === "/oauth/token" && req.method === "POST") {
-      const raw = await readRawBody(req);
+      const raw = await readRawBody(req, MAX_OAUTH_BODY_BYTES);
       const isJson = (req.headers["content-type"] ?? "").includes("application/json");
-      const params = isJson
-        ? new URLSearchParams(Object.entries(JSON.parse(raw) as Record<string, string>))
-        : new URLSearchParams(raw);
+      let params: URLSearchParams;
+      try {
+        params = isJson
+          ? new URLSearchParams(Object.entries(JSON.parse(raw) as Record<string, string>))
+          : new URLSearchParams(raw);
+      } catch {
+        sendJson(res, 400, { error: "invalid_request" });
+        return true;
+      }
 
       const grantType = params.get("grant_type");
       const nowSec = Math.floor(Date.now() / 1000);

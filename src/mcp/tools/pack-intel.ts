@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { estimateTokens } from "../../core/tokens.js";
 import { NOTE_TYPES } from "../../core/types.js";
 import {
   ARTIFACT_KINDS,
@@ -56,6 +57,9 @@ export function registerIntelToolPack(ctx: ToolPackContext): void {
           });
           const reasonTail = res.reason ? ` | reason: ${res.reason}` : "";
           return {
+            structuredContent: {
+              data: { action: args.action, noteId: res.noteId, project: res.project, pinnedAt: res.pinnedAt },
+            },
             content: [
               {
                 type: "text",
@@ -71,6 +75,10 @@ export function registerIntelToolPack(ctx: ToolPackContext): void {
           }
           const res = unpinNote(engine, args.id);
           return {
+            structuredContent: {
+              status: res.removed ? "ok" : "no_match",
+              data: { action: args.action, ...res },
+            },
             content: [
               {
                 type: "text",
@@ -83,7 +91,13 @@ export function registerIntelToolPack(ctx: ToolPackContext): void {
         }
 
         const pins = listPins(engine, args.project);
+        const items = pins.slice(0, 40).map(({ noteId, rev, project }) => ({ noteId, rev, project }));
         return {
+          structuredContent: {
+            status: pins.length ? "ok" : "no_match",
+            truncated: items.length < pins.length,
+            data: { action: args.action, total: pins.length, items },
+          },
           content: [{ type: "text", text: formatPinsCompact(pins, args.project) }],
         };
       });
@@ -123,7 +137,11 @@ export function registerIntelToolPack(ctx: ToolPackContext): void {
           kind: args.kind,
           tags: args.tags,
         });
-        return { content: [{ type: "text", text: res.receipt }] };
+        const { id, path, kind, lineCount, tokenCount, warnings } = res;
+        return {
+          structuredContent: { data: { id, path, kind, lineCount, tokenCount, warnings } },
+          content: [{ type: "text", text: res.receipt }],
+        };
       });
     },
   );
@@ -159,7 +177,15 @@ export function registerIntelToolPack(ctx: ToolPackContext): void {
           type: args.type,
           limit: args.limit,
         });
-        return { content: [{ type: "text", text: res.text }] };
+        const items = res.entries.map(({ id, ts, kind, project }) => ({ id, ts, kind, project }));
+        return {
+          structuredContent: {
+            status: items.length ? "ok" : "no_match",
+            truncated: items.length < res.totalMatched,
+            data: { sinceHours: res.sinceHours, total: res.totalMatched, items },
+          },
+          content: [{ type: "text", text: res.text }],
+        };
       });
     },
   );
@@ -192,7 +218,25 @@ export function registerIntelToolPack(ctx: ToolPackContext): void {
       return runLogged("vault_diff", detail, () => {
         if (args.action === "history") {
           const res = listNoteRevisions(engine, args.id, args.max_tokens);
-          return { content: [{ type: "text", text: res.text }] };
+          const items = [];
+          let remaining = args.max_tokens ?? 1200;
+          for (const { rev, createdAt, tokenCount } of res.revisions) {
+            const item = { rev, createdAt, tokenCount };
+            remaining -= estimateTokens(JSON.stringify(item)) + 1;
+            if (remaining < 0) break;
+            items.push(item);
+          }
+          return {
+            structuredContent: {
+              status: items.length ? "ok" : "no_match",
+              truncated: res.truncated || items.length < res.revisions.length,
+              data: {
+                action: args.action, noteId: res.note.id, currentRev: res.note.rev,
+                total: res.revisions.length, items,
+              },
+            },
+            content: [{ type: "text", text: res.text }],
+          };
         }
 
         if (args.action === "diff") {
@@ -202,7 +246,11 @@ export function registerIntelToolPack(ctx: ToolPackContext): void {
             toRev: args.to_rev,
             maxTokens: args.max_tokens,
           });
-          return { content: [{ type: "text", text: res.text }] };
+          const { text, truncated, ...changes } = res;
+          return {
+            structuredContent: { truncated, data: { action: args.action, ...changes } },
+            content: [{ type: "text", text }],
+          };
         }
 
         const targetRev = args.from_rev ?? args.to_rev;
@@ -218,6 +266,7 @@ export function registerIntelToolPack(ctx: ToolPackContext): void {
         });
         const warnLine = res.warnings.length > 0 ? `\nWARN: ${res.warnings.join(" | ")}` : "";
         return {
+          structuredContent: { data: { action: args.action, ...res } },
           content: [
             {
               type: "text",

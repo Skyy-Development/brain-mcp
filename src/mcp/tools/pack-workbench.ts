@@ -4,6 +4,7 @@ import {
   deleteMediaAsset,
   getMediaAsset,
   listMediaAssets,
+  type MediaAssetRecord,
 } from "../../store/media.js";
 import {
   deleteWorkbenchItem,
@@ -14,8 +15,25 @@ import {
   publishWorkbenchItem,
   readRepoFile,
   WORKBENCH_KINDS,
+  type WorkbenchItemRecord,
 } from "../../store/workbench.js";
-import type { ToolContentBlock, ToolPackContext } from "./shared.js";
+import type { ToolContentBlock, ToolPackContext, ToolTextResult } from "./shared.js";
+
+function publishedRef(r: WorkbenchItemRecord) {
+  return {
+    id: r.id, name: r.name, kind: r.kind, language: r.language, rev: r.rev,
+    targetRepo: r.targetRepo, targetPath: r.targetPath, forAgent: r.forAgent,
+    author: r.author, contentHash: r.contentHash, updatedAt: r.updatedAt,
+  };
+}
+
+function mediaRef(m: MediaAssetRecord) {
+  return {
+    id: m.id, title: m.title, relPath: m.relPath, mimeType: m.mimeType,
+    byteSize: m.byteSize, sha256: m.sha256, commitSha: m.commitSha,
+    noteId: m.noteId, apiUrl: m.apiUrl,
+  };
+}
 
 /**
  * Registers `vault_workbench` — lets agents WITHOUT direct GitHub/filesystem access
@@ -88,6 +106,15 @@ export function registerWorkbenchToolPack(ctx: ToolPackContext): void {
         .filter(Boolean)
         .join(" ");
 
+      const reply = (
+        content: string | ToolContentBlock[],
+        data: object,
+        options: { status?: string; truncated?: boolean } = {},
+      ): ToolTextResult => ({
+        content: typeof content === "string" ? [{ type: "text", text: content }] : content,
+        structuredContent: { action: args.action, data, ...options },
+      });
+
       return runLogged("vault_workbench", detail, async () => {
         if (args.action === "list_files") {
           const res = await listRepoFiles(engine.vdb, {
@@ -103,7 +130,7 @@ export function registerWorkbenchToolPack(ctx: ToolPackContext): void {
               (f) => `- ${f.path} (${f.language}${f.lineCount ? `, ${f.lineCount}L` : ""}${f.hasContent ? ", cached" : ""})`,
             ),
           ];
-          return { content: [{ type: "text", text: lines.join("\n") }] };
+          return reply(lines.join("\n"), res, { truncated: res.truncated });
         }
 
         if (args.action === "read_file") {
@@ -124,28 +151,28 @@ export function registerWorkbenchToolPack(ctx: ToolPackContext): void {
             `LINES ${res.startLine}-${res.endLine}/${res.totalLines} | ~${res.tokensServed}t${res.redactedSecrets > 0 ? ` | redacted_secrets:${res.redactedSecrets}` : ""}${res.truncated ? " | truncated" : ""}`,
             res.content,
           ];
-          return { content: [{ type: "text", text: meta.join("\n") }] };
+          const { content: _content, ...reference } = res;
+          return reply(meta.join("\n"), reference, { truncated: res.truncated });
         }
 
         if (args.action === "grep_files") {
           if (!args.query?.trim()) {
             throw new Error(`vault_workbench(action="grep_files") requires query.`);
           }
-          const hits = grepRepoFiles(engine.vdb.db, {
+          const limit = args.limit ?? 25;
+          const matches = grepRepoFiles(engine.vdb.db, {
             query: args.query,
             repoRoot: args.repo_root,
             prefix: args.prefix,
-            limit: args.limit ?? 25,
+            limit: limit + 1,
           });
+          const hits = matches.slice(0, limit);
+          const data = { count: hits.length, items: hits };
           if (hits.length === 0) {
-            return {
-              content: [
-                {
-                  type: "text",
-                  text: `GREP q="${args.query}" (0) — no matches in cached repo files. Run vault_code(action="index_repo") to cache repo files.`,
-                },
-              ],
-            };
+            return reply(
+              `GREP q="${args.query}" (0) — no matches in cached repo files. Run vault_code(action="index_repo") to cache repo files.`,
+              data,
+            );
           }
           const uniqueShas = Array.from(new Set(hits.map((h) => h.commitSha ?? "unknown")));
           const headerSha = uniqueShas.length === 1 ? ` | sha:${uniqueShas[0]}` : "";
@@ -153,7 +180,7 @@ export function registerWorkbenchToolPack(ctx: ToolPackContext): void {
             `GREP q="${args.query}" (${hits.length})${headerSha}`,
             ...hits.map((h) => `- ${h.file}:${h.line} | sha:${h.commitSha ?? "unknown"} | ${h.snippet}`),
           ];
-          return { content: [{ type: "text", text: lines.join("\n") }] };
+          return reply(lines.join("\n"), data, { truncated: matches.length > limit });
         }
 
         if (args.action === "publish") {
@@ -186,21 +213,24 @@ export function registerWorkbenchToolPack(ctx: ToolPackContext): void {
             res.mirrorPath ? `mirror: ${res.mirrorPath}` : "",
             ...res.warnings.map((w) => `WARN: ${w}`),
           ].filter(Boolean);
-          return { content: [{ type: "text", text: lines.join("\n") }] };
+          return reply(lines.join("\n"), {
+            ...publishedRef(r), created: res.created, mirrorPath: res.mirrorPath, warnings: res.warnings,
+          });
         }
 
         if (args.action === "list_published") {
-          const items = listWorkbenchItems(engine.vdb.db, {
+          const limit = args.limit ?? 20;
+          const matches = listWorkbenchItems(engine.vdb.db, {
             kind: args.kind,
             forAgent: args.for_agent,
             targetRepo: args.target_repo ?? args.repo_root,
             query: args.query,
-            limit: args.limit ?? 20,
+            limit: limit + 1,
           });
+          const items = matches.slice(0, limit);
+          const data = { count: items.length, items: items.map(publishedRef) };
           if (items.length === 0) {
-            return {
-              content: [{ type: "text", text: "WORKBENCH (0) — no published agent tools/scripts yet." }],
-            };
+            return reply("WORKBENCH (0) — no published agent tools/scripts yet.", data);
           }
           const lines = [
             `WORKBENCH (${items.length})`,
@@ -209,7 +239,7 @@ export function registerWorkbenchToolPack(ctx: ToolPackContext): void {
                 `- [${r.id}] ${r.name} (${r.kind}|${r.language}|rev:${r.rev}|for:${r.forAgent}|by:${r.author})${r.targetPath ? ` -> ${r.targetPath}` : ""}\n  ${r.summary || "(no summary)"}`,
             ),
           ];
-          return { content: [{ type: "text", text: lines.join("\n") }] };
+          return reply(lines.join("\n"), data, { truncated: matches.length > limit });
         }
 
         if (args.action === "get_published") {
@@ -229,7 +259,8 @@ export function registerWorkbenchToolPack(ctx: ToolPackContext): void {
             `LINES ${slice.startLine}-${slice.endLine}/${slice.totalLines} | sha256:${r.contentHash.slice(0, 12)} | ~${slice.tokensServed}t${slice.truncated ? " | truncated" : ""}`,
             slice.text,
           ].filter(Boolean);
-          return { content: [{ type: "text", text: lines.join("\n") }] };
+          const { text: _text, ...window } = slice;
+          return reply(lines.join("\n"), { ...publishedRef(r), ...window }, { truncated: slice.truncated });
         }
 
         if (args.action === "delete_published") {
@@ -237,16 +268,10 @@ export function registerWorkbenchToolPack(ctx: ToolPackContext): void {
             id: args.id,
             name: args.name,
           });
-          return {
-            content: [
-              {
-                type: "text",
-                text: del.archived
-                  ? `WORKBENCH_ARCHIVED [${del.id}] ${del.name}`
-                  : `WORKBENCH_NOT_FOUND "${args.id ?? args.name ?? ""}"`,
-              },
-            ],
-          };
+          return reply(
+            del.archived ? `WORKBENCH_ARCHIVED [${del.id}] ${del.name}` : `WORKBENCH_NOT_FOUND "${args.id ?? args.name ?? ""}"`,
+            del, { status: del.archived ? "ok" : "not_found" },
+          );
         }
 
         if (args.action === "attach_media") {
@@ -271,6 +296,8 @@ export function registerWorkbenchToolPack(ctx: ToolPackContext): void {
             },
           );
           let noteLinked = "";
+          let link: { id: string; rev: number } | null = null;
+          const errors: Array<{ id: string; code: string }> = [];
           if (args.note_id?.trim() && !deduplicated) {
             try {
               const p = engine.patch({
@@ -281,28 +308,33 @@ export function registerWorkbenchToolPack(ctx: ToolPackContext): void {
                 author: args.author ?? "agent:mcp",
               });
               noteLinked = ` | linked:[${p.id}] rev:${p.rev}`;
+              link = { id: p.id, rev: p.rev };
             } catch {
               noteLinked = " | note_link:skipped";
+              errors.push({ id: args.note_id.trim(), code: "NOTE_LINK_SKIPPED" });
             }
           }
           const lines = [
             `${deduplicated ? "MEDIA_EXISTS" : "MEDIA_ATTACHED"} [${asset.id}] ${asset.title} (${asset.mimeType}|${asset.byteSize}B${asset.commitSha ? `|sha:${asset.commitSha.slice(0, 12)}` : ""})${noteLinked}`,
             `path: ${asset.relPath} | url: ${asset.apiUrl} | embed: ${asset.obsidianEmbed}`,
           ];
-          return { content: [{ type: "text", text: lines.join("\n") }] };
+          return reply(lines.join("\n"), { ...mediaRef(asset), deduplicated, link, errors }, {
+            status: errors.length ? "partial" : "ok",
+          });
         }
 
         if (args.action === "list_media") {
-          const items = listMediaAssets(engine.vdb.db, {
+          const limit = args.limit ?? 20;
+          const matches = listMediaAssets(engine.vdb.db, {
             project: args.project,
             noteId: args.note_id,
             query: args.query,
-            limit: args.limit ?? 20,
+            limit: limit + 1,
           });
+          const items = matches.slice(0, limit);
+          const data = { count: items.length, items: items.map(mediaRef) };
           if (items.length === 0) {
-            return {
-              content: [{ type: "text", text: "NO_MATCH | MEDIA (0) — no visual references attached." }],
-            };
+            return reply("NO_MATCH | MEDIA (0) — no visual references attached.", data);
           }
           const lines = [
             `MEDIA (${items.length})`,
@@ -311,7 +343,7 @@ export function registerWorkbenchToolPack(ctx: ToolPackContext): void {
                 `- [${m.id}] ${m.title} (${m.mimeType}|${Math.round(m.byteSize / 1024)}KiB${m.noteId ? `|note:${m.noteId}` : ""}${m.commitSha ? `|@${m.commitSha.slice(0, 7)}` : ""}) ${m.apiUrl}`,
             ),
           ];
-          return { content: [{ type: "text", text: lines.join("\n") }] };
+          return reply(lines.join("\n"), data, { truncated: matches.length > limit });
         }
 
         if (args.action === "get_media") {
@@ -335,21 +367,19 @@ export function registerWorkbenchToolPack(ctx: ToolPackContext): void {
           if (wantImage && res.inlineBase64) {
             blocks.push({ type: "image", data: res.inlineBase64, mimeType: m.mimeType });
           }
-          return { content: blocks };
+          return reply(blocks, { ...mediaRef(m), inline: Boolean(res.inlineBase64) }, {
+            truncated: wantImage && !res.inlineBase64,
+          });
         }
 
         // action === "delete_media"
         const delId = (args.id ?? args.name ?? "").trim();
         if (!delId) throw new Error(`vault_workbench(action="delete_media") requires id.`);
         const del = deleteMediaAsset(engine.vdb, engine.config.vaultRoot, delId);
-        return {
-          content: [
-            {
-              type: "text",
-              text: del.deleted ? `MEDIA_DELETED [${del.id}]` : `MEDIA_NOT_FOUND [${del.id}]`,
-            },
-          ],
-        };
+        return reply(
+          del.deleted ? `MEDIA_DELETED [${del.id}]` : `MEDIA_NOT_FOUND [${del.id}]`,
+          del, { status: del.deleted ? "ok" : "not_found" },
+        );
       });
     },
   );

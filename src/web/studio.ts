@@ -1299,19 +1299,20 @@ dialog::backdrop {
     let inFence = false, fenceBuf = [], ul = null;
 
     const flushUl = () => { if (ul) { frag.append(ul); ul = null; } };
+    const flushCode = () => {
+      const pre = document.createElement("pre");
+      const code = document.createElement("code");
+      code.textContent = fenceBuf.join(nl);
+      pre.append(code);
+      frag.append(pre);
+      inFence = false;
+    };
 
     for (const line of lines) {
       if (line.trim().startsWith(fence)) {
         flushUl();
         if (!inFence) { inFence = true; fenceBuf = []; }
-        else {
-          const pre = document.createElement("pre");
-          const code = document.createElement("code");
-          code.textContent = fenceBuf.join(nl);
-          pre.append(code);
-          frag.append(pre);
-          inFence = false;
-        }
+        else flushCode();
         continue;
       }
       if (inFence) { fenceBuf.push(line); continue; }
@@ -1339,6 +1340,7 @@ dialog::backdrop {
       frag.append(p);
     }
     flushUl();
+    if (inFence) flushCode();
     return frag;
   }
 
@@ -1367,6 +1369,7 @@ dialog::backdrop {
       b.textContent = label;
       b.addEventListener("click", () => {
         state.project = slug;
+        if (searchInput.value.trim()) scheduleSearch();
         renderProjectRow(stats);
         renderRail();
       });
@@ -1554,7 +1557,9 @@ dialog::backdrop {
     }
   }
 
+  let noteRequest = 0;
   async function openNote(id) {
+    const request = ++noteRequest;
     state.selectedId = id;
     renderRail();
     fireSignal(id);
@@ -1566,8 +1571,10 @@ dialog::backdrop {
 
     try {
       const res = await apiFetch("/api/note/" + encodeURIComponent(id));
+      if (request !== noteRequest) return;
       if (!res.ok) { body.textContent = "Note not found."; return; }
       const data = await res.json();
+      if (request !== noteRequest) return;
       const n = data.note;
       body.replaceChildren();
 
@@ -1650,14 +1657,18 @@ dialog::backdrop {
         body.append(blk);
       }
     } catch {
-      body.textContent = "Unable to load note.";
+      if (request === noteRequest) body.textContent = "Unable to load note.";
     }
   }
 
+  let overviewRequest = 0;
   async function refresh() {
+    const request = ++overviewRequest;
     try {
       const res = await apiFetch("/api/overview");
+      if (!res.ok) return false;
       const data = await res.json();
+      if (request !== overviewRequest) return false;
       state.stats = data.stats;
       state.evolution = data.evolution || null;
       state.codeStats = data.codeStats || null;
@@ -1672,7 +1683,8 @@ dialog::backdrop {
       renderTopStats(data.stats, data.evolution);
       renderProjectRow(data.stats);
       renderRail();
-    } catch {}
+      return true;
+    } catch { return false; }
   }
 
   function verbForAction(action) {
@@ -1757,7 +1769,9 @@ dialog::backdrop {
         }
 
         const mutating = /write|patch|fact|checkpoint|stash|pin|merge|task|diff|code|verify|collab|workbench|refresh_request|fs_sync|maintain/.test(ev.action || "");
-        const afterRefresh = () => {
+        const noteAtEvent = noteRequest;
+        const afterRefresh = (ready = true) => {
+          if (!ready || noteAtEvent !== noteRequest) return;
           if (!ev.crawl && ids.length && state.followAgent && sim.has(ids[0])) {
             flyTo(ids[0]);
             if (ev.action === "vault_read" || ev.action === "vault_write" || ev.action === "vault_patch") {
@@ -1778,21 +1792,28 @@ dialog::backdrop {
 
   // ── Bindings ───────────────────────────────────────────────────────────────
   let searchTimer = null;
+  let searchRequest = 0;
   const searchInput = document.getElementById("searchInput");
-  searchInput.addEventListener("input", () => {
+  function scheduleSearch() {
     clearTimeout(searchTimer);
+    const request = ++searchRequest;
     const q = searchInput.value.trim();
     if (!q) { state.matchedIds = null; renderRail(); return; }
     searchTimer = setTimeout(async () => {
       try {
-        const res = await apiFetch("/api/search?q=" + encodeURIComponent(q));
+        const params = new URLSearchParams({ q });
+        if (state.project) params.set("project", state.project);
+        const res = await apiFetch("/api/search?" + params);
+        if (!res.ok) return;
         const data = await res.json();
+        if (request !== searchRequest) return;
         state.matchedIds = new Set((data.hits || []).map((h) => h.id));
         for (const id of state.matchedIds) fireSignal(id);
         renderRail();
       } catch {}
     }, 140);
-  });
+  }
+  searchInput.addEventListener("input", scheduleSearch);
 
   window.addEventListener("keydown", (e) => {
     const tag = document.activeElement?.tagName;
@@ -1874,10 +1895,11 @@ dialog::backdrop {
   });
   document.getElementById("resetBtn").addEventListener("click", () => {
     state.targetRotY = 0.52; state.targetRotX = 0.34; state.targetZoom = 1.0;
-    state.panX = 0; state.panY = 0; state.matchedIds = null; searchInput.value = "";
-    renderRail();
+    state.panX = 0; state.panY = 0; searchInput.value = "";
+    scheduleSearch();
   });
   document.getElementById("closeDrawer").addEventListener("click", () => {
+    ++noteRequest;
     state.selectedId = null;
     document.getElementById("drawer").classList.add("closed");
     document.getElementById("drawer").classList.remove("wide");
@@ -1951,16 +1973,17 @@ dialog::backdrop {
   document.getElementById("authForm").addEventListener("submit", async (e) => {
     e.preventDefault();
     const fd = new FormData(e.target);
-    state.token = String(fd.get("token") || "").trim();
-    sessionStorage.setItem("vault_token", state.token);
-    const res = await fetch("/api/overview", { headers: authHeaders() });
+    const token = String(fd.get("token") || "").trim();
+    const res = await fetch("/api/overview", { headers: { Authorization: "Bearer " + token } });
     if (!res.ok) { document.getElementById("authErr").textContent = "Invalid API key."; return; }
+    state.token = token;
+    sessionStorage.setItem("vault_token", token);
     document.getElementById("authErr").textContent = "";
     authDlg.close();
     await refresh(); connectSse();
   });
 
-  refresh().then(() => connectSse());
+  refresh().then((ready) => { if (ready) connectSse(); });
 })();
 </script>
 </body>

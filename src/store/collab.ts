@@ -156,7 +156,7 @@ function normalizeRepoRoot(repoRoot?: string | null): string | null {
   if (/^[a-z][a-z0-9+.-]*:\/\//i.test(cleaned)) {
     return cleaned.replace(/\/+$/, "");
   }
-  const normalized = cleaned.replace(/\\/g, "/").replace(/\/+/g, "/");
+  const normalized = path.posix.normalize(cleaned.replace(/\\/g, "/"));
   if (normalized.length > 1 && !/^[a-z]:\/$/i.test(normalized)) {
     return normalized.replace(/\/+$/, "");
   }
@@ -386,6 +386,11 @@ function claimWorkInTx(db: DatabaseSync, opts: ClaimInTxOptions): ClaimInTxResul
     )
     .all(opts.nowIso, opts.agentId) as unknown as RawWorkClaimRow[];
 
+  // Renew and release address the whole lease by ID, even across scopes.
+  if (opts.requestedLeaseId && otherActive.some((row) => row.lease_id === opts.requestedLeaseId)) {
+    throw new Error(`Work lease "${opts.requestedLeaseId}" is owned by another agent.`);
+  }
+
   const conflicts = findOverlaps(
     opts.scopeKind,
     opts.normalizedResources,
@@ -530,7 +535,7 @@ export function normalizeResource(scopeKind: ScopeKind, resource: string): strin
   let s = resource.trim();
   if (!s) return "";
   if (isPathScope(scopeKind)) {
-    s = s.replace(/\\/g, "/").replace(/\/+/g, "/").replace(/^(\.\/)+/, "");
+    s = path.posix.normalize(s.replace(/\\/g, "/"));
     if (s.length > 1) {
       s = s.replace(/\/+$/, "");
     }
@@ -549,6 +554,10 @@ export function resourcesOverlap(
   if (!a || !b) return false;
   if (a === b) return true;
   if (isPathScope(aKind) && isPathScope(bKind)) {
+    if (a === "." || b === ".") {
+      const child = a === "." ? b : a;
+      return child !== ".." && !child.startsWith("../") && !path.posix.isAbsolute(child);
+    }
     const aPrefix = a.endsWith("/") ? a : `${a}/`;
     const bPrefix = b.endsWith("/") ? b : `${b}/`;
     return a.startsWith(bPrefix) || b.startsWith(aPrefix);
@@ -809,6 +818,7 @@ export function releaseClaim(
     leaseId?: string;
     agentId?: string;
     resource?: string;
+    resources?: string[];
     project?: string;
     repoRoot?: string;
     expectedRev?: number;
@@ -817,14 +827,20 @@ export function releaseClaim(
   const id = opts.id?.trim();
   const leaseId = opts.leaseId?.trim();
   const agentId = opts.agentId?.trim();
-  const rawResource = opts.resource?.trim();
+  const resources = [opts.resource, ...(opts.resources ?? [])].filter(
+    (resource): resource is string => Boolean(resource?.trim()),
+  );
   const project = normalizeProject(opts.project);
   const repoRoot = normalizeRepoRoot(opts.repoRoot);
   const expectedRev = validateExpectedRev(opts.expectedRev);
 
-  if (!id && !leaseId && !agentId && !rawResource) {
+  // An explicitly empty resource selector must never expand to a whole lease.
+  if (resources.length === 0 && (opts.resource !== undefined || opts.resources !== undefined)) {
+    throw new Error("releaseClaim requires a non-empty resource filter.");
+  }
+  if (!id && !leaseId && !agentId && resources.length === 0) {
     throw new Error(
-      "releaseClaim requires at least one of id, leaseId, agentId, or resource.",
+      "releaseClaim requires at least one of id, leaseId, agentId, resource, or resources.",
     );
   }
 
@@ -862,10 +878,11 @@ export function releaseClaim(
       );
     }
 
-    const matched = rawResource
+    const matched = resources.length > 0
       ? candidates.filter((row) => {
           const kind = row.scope_kind as ScopeKind;
-          return foldResource(kind, row.resource) === foldResource(kind, rawResource);
+          const target = foldResource(kind, row.resource);
+          return resources.some((resource) => target === foldResource(kind, resource));
         })
       : candidates;
 
@@ -1045,21 +1062,24 @@ export function createHandoff(
     const released: string[] = [];
     if (opts.releaseClaims) {
       pruneExpiredClaims(vdb.db, nowIso);
-      const activeRows = releaseLeaseId
-        ? (vdb.db
-            .prepare(
-              "SELECT id FROM work_claims WHERE status = 'active' AND agent_id = ? AND lease_id = ?",
-            )
-            .all(fromAgent, releaseLeaseId) as Array<{ id: string }>)
-        : (vdb.db
-            .prepare(
-              "SELECT id FROM work_claims WHERE status = 'active' AND agent_id = ?",
-            )
-            .all(fromAgent) as Array<{ id: string }>);
+      const activeRows = listActiveClaims(vdb.db, {
+        agentId: fromAgent,
+        leaseId: releaseLeaseId ?? undefined,
+        project: opts.project,
+        repoRoot: opts.repoRoot,
+      });
+      // An explicit lease transfers the whole scoped lease. Otherwise a file
+      // handoff must leave the sender's other files and tasks alone.
+      const fileFilter = !releaseLeaseId && files.length > 0
+        ? new Set(files.map((file) => foldResource("file", file)))
+        : null;
       const releaseStmt = vdb.db.prepare(
         "UPDATE work_claims SET status = 'released', rev = rev + 1 WHERE id = ? AND status = 'active'",
       );
       for (const row of activeRows) {
+        if (fileFilter && (row.scopeKind !== "file" || !fileFilter.has(foldResource("file", row.resource)))) {
+          continue;
+        }
         const res = releaseStmt.run(row.id);
         if (Number(res.changes ?? 0) > 0) {
           released.push(row.id);
@@ -1121,6 +1141,9 @@ export function acceptHandoff(
       throw new Error(
         `HANDOFF_ALREADY_ACCEPTED: Handoff "${id}" is already ${existing.status} (by "${existing.to_agent}").`,
       );
+    }
+    if (existing.to_agent !== "any" && existing.to_agent !== agentId) {
+      throw new Error(`Handoff "${id}" is assigned to "${existing.to_agent}".`);
     }
 
     const currentRev = Number(existing.rev ?? 1);
@@ -1249,23 +1272,18 @@ export function listHandoffs(
   const where = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
   const limit = Math.max(1, Math.min(100, opts?.limit ?? 20));
 
-  let rows = db
-    .prepare(
-      `SELECT * FROM handoffs ${where}
-       ORDER BY created_at DESC, rowid DESC
-       LIMIT ?`,
-    )
-    .all(...params, limit) as unknown as RawHandoffRow[];
-
   const repoRoot = normalizeRepoRoot(opts?.repoRoot);
-  if (repoRoot) {
-    const targetRepo = foldRepoRoot(repoRoot);
-    rows = rows.filter(
-      (r) => r.repo_root !== null && foldRepoRoot(r.repo_root) === targetRepo,
-    );
+  const targetRepo = repoRoot ? foldRepoRoot(repoRoot) : null;
+  const rows = db
+    .prepare(`SELECT * FROM handoffs ${where} ORDER BY created_at DESC, rowid DESC`)
+    .iterate(...params) as unknown as Iterable<RawHandoffRow>;
+  const results: HandoffRecord[] = [];
+  for (const row of rows) {
+    if (targetRepo && (!row.repo_root || foldRepoRoot(row.repo_root) !== targetRepo)) continue;
+    results.push(mapHandoffRow(row));
+    if (results.length >= limit) break;
   }
-
-  return rows.map(mapHandoffRow);
+  return results;
 }
 
 export function getCollabSummary(db: DatabaseSync): CollabSummary {

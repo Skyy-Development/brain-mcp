@@ -1,4 +1,7 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
+import { z } from "zod";
+import { NOTE_TYPES } from "../core/types.js";
+import { PayloadTooLargeError, readRawBody } from "../mcp/http-body.js";
 import type { McpAuthController } from "../mcp/auth.js";
 import type { VaultActivityEvent } from "../mcp/server.js";
 import { getMemoryStateMap } from "../store/cognition.js";
@@ -126,30 +129,28 @@ function checkWebAuth(req: IncomingMessage, url: URL, auth: McpAuthController): 
   return false;
 }
 
-function readJson(req: IncomingMessage, maxBytes = 1024 * 1024): Promise<Record<string, unknown>> {
-  return new Promise((resolve, reject) => {
-    const chunks: Buffer[] = [];
-    let total = 0;
-    req.on("data", (c: Buffer) => {
-      total += c.length;
-      if (total > maxBytes) {
-        reject(new Error("Payload too large"));
-        req.destroy();
-        return;
-      }
-      chunks.push(c);
-    });
-    req.on("end", () => {
-      try {
-        const raw = Buffer.concat(chunks).toString("utf8").trim();
-        resolve(raw ? (JSON.parse(raw) as Record<string, unknown>) : {});
-      } catch (e) {
-        reject(e);
-      }
-    });
-    req.on("error", reject);
+async function readJson(req: IncomingMessage): Promise<Record<string, unknown>> {
+  const raw = (await readRawBody(req, 1024 * 1024)).trim();
+  const data = raw ? JSON.parse(raw) : {};
+  if (!data || typeof data !== "object" || Array.isArray(data)) throw new Error("Expected a JSON object");
+  return data;
+}
+
+function sendInputError(res: ServerResponse, err: unknown): void {
+  sendJson(res, err instanceof PayloadTooLargeError ? 413 : 400, {
+    error: err instanceof Error ? err.message : String(err),
   });
 }
+
+const noteInput = z.object({
+  title: z.string().trim().min(1),
+  body: z.string().trim().min(1),
+  type: z.enum(NOTE_TYPES).default("note"),
+  project: z.string().trim().optional(),
+  tags: z.array(z.string()).optional(),
+  tldr: z.string().trim().optional(),
+  force: z.boolean().optional(),
+});
 
 /**
  * Handles the built-in 3D Brain Studio Web UI (/) and its JSON/SSE API (/api/*).
@@ -301,7 +302,7 @@ export async function handleWebStudioRoute(
       });
       sendJson(res, 200, resEv);
     } catch (err) {
-      sendJson(res, 400, { error: err instanceof Error ? err.message : String(err) });
+      sendInputError(res, err);
     }
     return true;
   }
@@ -329,7 +330,7 @@ export async function handleWebStudioRoute(
       });
       sendJson(res, 201, finding);
     } catch (err) {
-      sendJson(res, 400, { error: err instanceof Error ? err.message : String(err) });
+      sendInputError(res, err);
     }
     return true;
   }
@@ -354,7 +355,7 @@ export async function handleWebStudioRoute(
       });
       sendJson(res, 200, resAud);
     } catch (err) {
-      sendJson(res, 400, { error: err instanceof Error ? err.message : String(err) });
+      sendInputError(res, err);
     }
     return true;
   }
@@ -393,7 +394,7 @@ export async function handleWebStudioRoute(
       });
       sendJson(res, 200, crawlRes);
     } catch (err) {
-      sendJson(res, 400, { error: err instanceof Error ? err.message : String(err) });
+      sendInputError(res, err);
     }
     return true;
   }
@@ -481,36 +482,21 @@ export async function handleWebStudioRoute(
 
   if (url.pathname === "/api/note" && req.method === "POST") {
     try {
-      const body = await readJson(req);
-      const title = String(body.title ?? "").trim();
-      const content = String(body.body ?? "").trim();
-      if (!title || !content) {
-        sendJson(res, 400, { error: "title and body are required" });
-        return true;
-      }
+      const body = noteInput.parse(await readJson(req));
       const t0 = performance.now();
-      const written = engine.write({
-        title,
-        type: (body.type as never) ?? "note",
-        project: typeof body.project === "string" && body.project.trim() ? body.project.trim() : undefined,
-        tags: Array.isArray(body.tags) ? body.tags.map(String) : undefined,
-        tldr: typeof body.tldr === "string" && body.tldr.trim() ? body.tldr.trim() : undefined,
-        body: content,
-        author: "human:web-ui",
-        force: Boolean(body.force),
-      });
+      const written = engine.write({ ...body, author: "human:web-ui" });
       onActivity({
         ts: new Date().toISOString(),
         kind: "tool",
         action: "web_write",
-        detail: `title="${title}" proj=${body.project || "*"}`,
+        detail: `title="${body.title}" proj=${body.project || "*"}`,
         latencyMs: performance.now() - t0,
         ok: true,
         result: `CREATED [${written.id}] rev:${written.rev} ~${written.tokenCount}t`,
       });
       sendJson(res, 201, written);
     } catch (err) {
-      sendJson(res, 400, { error: err instanceof Error ? err.message : String(err) });
+      sendInputError(res, err);
     }
     return true;
   }
@@ -539,7 +525,7 @@ export async function handleWebStudioRoute(
       });
       sendJson(res, 201, resFact);
     } catch (err) {
-      sendJson(res, 400, { error: err instanceof Error ? err.message : String(err) });
+      sendInputError(res, err);
     }
     return true;
   }

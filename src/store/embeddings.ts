@@ -1,7 +1,11 @@
 import type { DatabaseSync } from "node:sqlite";
 import type { EmbeddingProvider, NoteRecord } from "../core/types.js";
 import type { VaultDatabase } from "./db.js";
-import { listAllNotes } from "./search.js";
+import { normalizeProjectSlug } from "./search.js";
+
+const ELIGIBLE_NOTE = "n.id NOT IN ('idx-master', 'idx-facts')";
+const CURRENT_VECTOR = `e.model = ? AND e.content_hash = n.content_hash AND e.dim > 0
+  AND typeof(e.vec) = 'blob' AND length(e.vec) = e.dim * 4`;
 
 type FeatureExtractor = (
   input: string | string[],
@@ -19,13 +23,19 @@ async function getOnnxExtractor(model: string): Promise<FeatureExtractor> {
       return (await pipeline("feature-extraction", model, {
         dtype: "q8",
       })) as unknown as FeatureExtractor;
-    })();
+    })().catch((err) => {
+      // Only successful loads should remain cached after a transient download failure.
+      pipelineCache.delete(model);
+      throw err;
+    });
     pipelineCache.set(model, promise);
   }
   return promise;
 }
 
-export function buildEmbeddingText(note: NoteRecord): string {
+type EmbeddingText = Pick<NoteRecord, "title" | "tldr" | "project" | "tags" | "summary">;
+
+export function buildEmbeddingText(note: EmbeddingText): string {
   const parts = [
     note.title,
     note.tldr,
@@ -36,17 +46,8 @@ export function buildEmbeddingText(note: NoteRecord): string {
   return parts.join(". ");
 }
 
-function toBlob(vec: number[]): Uint8Array {
-  const f32 = Float32Array.from(vec);
-  return new Uint8Array(f32.buffer, f32.byteOffset, f32.byteLength);
-}
-
-function fromBlob(buf: Uint8Array): Float32Array {
-  return new Float32Array(buf.buffer, buf.byteOffset, Math.floor(buf.byteLength / 4));
-}
-
 function dotProduct(a: Float32Array, b: Float32Array): number {
-  const len = Math.min(a.length, b.length);
+  const len = a.length;
   let sum = 0;
   for (let i = 0; i < len; i++) {
     sum += a[i]! * b[i]!;
@@ -74,67 +75,61 @@ export class EmbeddingStore {
     return out.tolist().map((row) => Float32Array.from(row));
   }
 
-  /**
-   * Incrementally embeds any active notes whose content_hash changed or lacks a vector.
-   * Uses batched ONNX inference (batch size 16) for optimal CPU vectorization.
-   */
-  async syncMissing(vdb: VaultDatabase): Promise<{ embedded: number; total: number; durationMs: number }> {
+  /** Embed only missing or stale notes. Inference must run outside SQLite write transactions. */
+  async syncMissing(
+    vdb: VaultDatabase,
+    opts?: { includeArchived?: boolean },
+  ): Promise<{ embedded: number; total: number; durationMs: number }> {
     const start = performance.now();
     if (!this.enabled) return { embedded: 0, total: 0, durationMs: 0 };
 
-    const activeNotes = listAllNotes(vdb.db, { includeArchived: false }).filter(
-      (n) => n.id !== "idx-master",
-    );
-    const existingRows = vdb.db
-      .prepare("SELECT note_id, content_hash, model FROM note_embeddings")
-      .all() as Array<{ note_id: string; content_hash: string; model: string }>;
+    const eligible = opts?.includeArchived ? ELIGIBLE_NOTE : `${ELIGIBLE_NOTE} AND n.is_archived = 0`;
+    const { total } = vdb.db.prepare(`SELECT count(*) AS total FROM notes n WHERE ${eligible}`)
+      .get() as { total: number };
+    // Avoid loading every note and tag on each warm search. Fetch tags together
+    // with the text and hash so they all refer to the same SQLite snapshot.
+    const pending = vdb.db.prepare(
+      `SELECT n.id, n.content_hash, n.title, n.tldr, n.project, substr(n.summary, 1, 420) AS summary,
+              (SELECT json_group_array(tag ORDER BY tag) FROM note_tags WHERE note_id = n.id) AS tags
+       FROM notes n LEFT JOIN note_embeddings e ON e.note_id = n.id AND ${CURRENT_VECTOR}
+       WHERE ${eligible} AND e.note_id IS NULL ORDER BY n.id`,
+    ).all(this.model) as Array<Omit<EmbeddingText, "tags"> & { id: string; content_hash: string; tags: string }>;
 
-    const existing = new Map(existingRows.map((r) => [r.note_id, r]));
-    const pending = activeNotes.filter((n) => {
-      const cur = existing.get(n.id);
-      return !cur || cur.content_hash !== n.contentHash || cur.model !== this.model;
-    });
-
-    if (pending.length === 0) {
-      return { embedded: 0, total: activeNotes.length, durationMs: 0 };
-    }
-
+    let embedded = 0;
     const batchSize = 16;
-    const nowIso = new Date().toISOString();
-
     for (let i = 0; i < pending.length; i += batchSize) {
       const batch = pending.slice(i, i + batchSize);
-      const vectors = await this.embedTexts(batch.map(buildEmbeddingText));
-      vdb.withTransaction(() => {
+      const vectors = await this.embedTexts(
+        batch.map((n) => buildEmbeddingText({ ...n, tags: JSON.parse(n.tags) })),
+      );
+      embedded += vdb.withTransaction(() => {
+        // Another writer may edit or delete the note, or finish the same job, during inference.
         const stmt = vdb.db.prepare(
           `INSERT INTO note_embeddings (note_id, model, dim, content_hash, vec, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?)
+           SELECT n.id, ?, ?, n.content_hash, ?, ?
+           FROM notes n LEFT JOIN note_embeddings e ON e.note_id = n.id AND ${CURRENT_VECTOR}
+           WHERE n.id = ? AND n.content_hash = ? AND e.note_id IS NULL
            ON CONFLICT(note_id) DO UPDATE SET
-             model = excluded.model,
-             dim = excluded.dim,
-             content_hash = excluded.content_hash,
-             vec = excluded.vec,
-             updated_at = excluded.updated_at`,
+             model = excluded.model, dim = excluded.dim, content_hash = excluded.content_hash,
+             vec = excluded.vec, updated_at = excluded.updated_at`,
         );
-        for (let j = 0; j < batch.length; j++) {
-          const note = batch[j]!;
+        const now = new Date().toISOString();
+        let written = 0;
+        for (const [j, note] of batch.entries()) {
           const vec = vectors[j];
-          if (!vec) continue;
-          stmt.run(
-            note.id,
-            this.model,
-            vec.length,
-            note.contentHash,
-            toBlob(Array.from(vec)),
-            nowIso,
-          );
+          if (!vec?.length || !vec.every(Number.isFinite)) throw new Error("Invalid embedding vector");
+          const bytes = new Uint8Array(vec.buffer, vec.byteOffset, vec.byteLength);
+          written += Number(stmt.run(
+            this.model, vec.length, bytes, now, this.model, note.id, note.content_hash,
+          ).changes);
         }
+        return written;
       });
     }
 
     return {
-      embedded: pending.length,
-      total: activeNotes.length,
+      embedded,
+      total,
       durationMs: Math.round((performance.now() - start) * 100) / 100,
     };
   }
@@ -150,6 +145,7 @@ export class EmbeddingStore {
       project?: string;
       type?: string;
       status?: string;
+      tags?: string[];
       includeArchived?: boolean;
       includeSuperseded?: boolean;
       excludeIds?: Set<string>;
@@ -159,16 +155,22 @@ export class EmbeddingStore {
   ): Promise<Array<{ noteId: string; similarity: number }>> {
     if (!this.enabled || !query.trim()) return [];
     const [queryVec] = await this.embedTexts([query]);
-    if (!queryVec) return [];
+    if (!queryVec?.length) return [];
 
-    const clauses: string[] = ["e.model = ?"];
-    const params: Array<string | number> = [this.model];
+    const clauses: string[] = [ELIGIBLE_NOTE, CURRENT_VECTOR, "e.dim = ?"];
+    const params: Array<string | number> = [this.model, queryVec.length];
 
     if (!opts?.includeArchived) clauses.push("n.is_archived = 0");
-    if (!opts?.includeSuperseded) clauses.push("n.status != 'superseded'");
-    if (opts?.project) {
-      clauses.push("n.project = ?");
-      params.push(opts.project);
+    if (!opts?.includeSuperseded && opts?.status !== "superseded") clauses.push("n.status != 'superseded'");
+    const project = normalizeProjectSlug(opts?.project);
+    if (project) {
+      clauses.push("(lower(n.project) = ? OR lower(n.project) = lower(?))");
+      params.push(project, opts!.project!.trim());
+    }
+    const tags = opts?.tags?.map((t) => t.trim().toLowerCase().replace(/^#/, "")).filter(Boolean);
+    if (tags?.length) {
+      clauses.push(`n.id IN (SELECT note_id FROM note_tags WHERE tag IN (${tags.map(() => "?").join(",")}))`);
+      params.push(...tags);
     }
     if (opts?.type) {
       clauses.push("n.type = ?");
@@ -192,19 +194,24 @@ export class EmbeddingStore {
 
     for (const r of rows) {
       if (opts?.excludeIds?.has(r.note_id)) continue;
-      const sim = dotProduct(queryVec, fromBlob(r.vec));
-      if (sim >= minSim) {
-        scored.push({ noteId: r.note_id, similarity: Math.round(sim * 1000) / 1000 });
+      const vec = new Float32Array(r.vec.buffer, r.vec.byteOffset, queryVec.length);
+      const sim = dotProduct(queryVec, vec);
+      if (Number.isFinite(sim) && sim >= minSim) {
+        scored.push({ noteId: r.note_id, similarity: sim });
       }
     }
 
-    scored.sort((a, b) => b.similarity - a.similarity);
-    return scored.slice(0, opts?.limit ?? 20);
+    scored.sort((a, b) => b.similarity - a.similarity || a.noteId.localeCompare(b.noteId));
+    return scored.slice(0, opts?.limit ?? 20).map(({ noteId, similarity }) => ({
+      noteId,
+      similarity: Math.round(similarity * 1000) / 1000,
+    }));
   }
 
   getEmbeddedCount(db: DatabaseSync): number {
     const row = db
-      .prepare("SELECT COUNT(*) AS c FROM note_embeddings WHERE model = ?")
+      .prepare(`SELECT COUNT(*) AS c FROM note_embeddings e JOIN notes n ON n.id = e.note_id
+                WHERE ${ELIGIBLE_NOTE} AND ${CURRENT_VECTOR}`)
       .get(this.model) as { c: number };
     return Number(row.c ?? 0);
   }

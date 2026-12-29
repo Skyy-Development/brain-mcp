@@ -1,4 +1,5 @@
 import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import type { DatabaseSync } from "node:sqlite";
@@ -87,6 +88,8 @@ export interface IndexGitHubRepoOptions extends IndexRepoOptions {
 
 export interface IndexRepoResult {
   repoRoot: string;
+  headSha?: string;
+  workingTreeFileCount?: number;
   filesScanned: number;
   filesUpdated: number;
   filesRemoved: number;
@@ -1011,6 +1014,29 @@ function readGitHeadSha(repoRoot: string): string | undefined {
   }
 }
 
+// Check the bytes we actually indexed against Git's tree. A clean status
+// alone misses ignored files and may hide line-ending or filter conversions.
+function readGitBlobIds(repoRoot: string, commit: string): Map<string, string> {
+  const blobs = new Map<string, string>();
+  try {
+    const tree = execFileSync("git", ["ls-tree", "-r", "-z", commit, "--", "."], {
+      cwd: repoRoot,
+      encoding: "utf8",
+      maxBuffer: 16 * 1024 * 1024,
+      timeout: 10_000,
+      stdio: ["ignore", "pipe", "pipe"],
+      windowsHide: true,
+    });
+    for (const entry of tree.split("\0")) {
+      const match = /^100\d{3} blob ([0-9a-f]{40})\t/.exec(entry);
+      if (match?.[1]) blobs.set(entry.slice(match[0].length), match[1]);
+    }
+  } catch {
+    // Unknown files retain working-tree provenance.
+  }
+  return blobs;
+}
+
 interface PreparedFileUpdate {
   relPath: string;
   language: string;
@@ -1165,6 +1191,7 @@ function commitCodeIndexUpdate(
     includeCommits: boolean;
     verifiedHeadSha?: string;
     stampAllFilesHead?: boolean;
+    workingTreePaths?: Set<string>;
     ownerIdentity?: string;
   },
 ): { symbolsIndexed: number; depsIndexed: number; commitsIndexed: number; totalFiles: number } {
@@ -1242,7 +1269,7 @@ function commitCodeIndexUpdate(
         u.content,
         headSha,
       );
-      if (upsertFileRev && headSha) {
+      if (upsertFileRev && headSha && !opts.workingTreePaths?.has(u.relPath)) {
         upsertFileRev.run(
           repoKey,
           headSha,
@@ -1347,6 +1374,13 @@ function commitCodeIndexUpdate(
         headSha,
       );
     }
+    if (opts.workingTreePaths) {
+      // Include unchanged cached rows, which may have changed provenance
+      // without changing their bytes (e.g. after a reset).
+      const clearSha = db.prepare("UPDATE code_files SET commit_sha = NULL WHERE repo_root = ? AND rel_path = ?");
+      for (const relPath of opts.workingTreePaths) clearSha.run(repoKey, relPath);
+      if (!headSha) db.prepare("DELETE FROM meta WHERE key = ?").run(`code_head:${repoKey}`);
+    }
     if (opts.ownerIdentity) {
       db.prepare("INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)").run(
         `code_owner:${repoKey}`,
@@ -1403,6 +1437,10 @@ export function indexRepository(
 
   const discovered = walkSourceFiles(normRoot, maxFiles);
   const seenPaths = new Set<string>(discovered.map((f) => f.relPath));
+  const { gitAvailable, commits } = readGitCommits(normRoot, maxCommits);
+  const verifiedHeadSha = (commits[0]?.sha ?? readGitHeadSha(normRoot))?.toLowerCase();
+  const blobs = verifiedHeadSha ? readGitBlobIds(normRoot, verifiedHeadSha) : undefined;
+  const workingTreePaths = new Set<string>();
 
   const existingHashes = new Map<string, string>();
   const existingHasContent = new Set<string>();
@@ -1422,6 +1460,14 @@ export function indexRepository(
       continue;
     }
 
+    const blobId = blobs?.get(f.relPath);
+    const matchesTree = blobId && createHash("sha1")
+      .update(`blob ${Buffer.byteLength(content)}\0`)
+      .update(content)
+      .digest("hex") === blobId;
+    if (!matchesTree) {
+      workingTreePaths.add(f.relPath);
+    }
     const hash = sha256(content);
     if (existingHashes.get(f.relPath) === hash && existingHasContent.has(f.relPath)) {
       continue;
@@ -1453,10 +1499,6 @@ export function indexRepository(
     }
   }
 
-  const { gitAvailable, commits } = readGitCommits(normRoot, maxCommits);
-  const verifiedHeadSha = (
-    commits[0]?.sha ?? (gitAvailable ? readGitHeadSha(normRoot) : undefined)
-  )?.toLowerCase();
   const counts = commitCodeIndexUpdate(vdb, {
     repoKey: normRoot,
     updates,
@@ -1465,11 +1507,14 @@ export function indexRepository(
     commits,
     includeCommits: gitAvailable,
     verifiedHeadSha,
+    workingTreePaths,
     stampAllFilesHead: true,
   });
 
   return {
     repoRoot: normRoot,
+    headSha: verifiedHeadSha,
+    workingTreeFileCount: workingTreePaths.size,
     filesScanned: seenPaths.size,
     filesUpdated: updates.length,
     filesRemoved: removedPaths.length,

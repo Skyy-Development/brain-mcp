@@ -14,6 +14,35 @@ import {
 } from "../../store/verifier.js";
 import type { ToolPackContext } from "./shared.js";
 
+function findingRef({ targetType, targetId, status, confidence, issueKind, evidencePath, checkedAt }: VerificationFinding) {
+  return { targetType, targetId, status, confidence, issueKind, evidencePath, checkedAt };
+}
+
+function verificationResult(
+  lines: string[],
+  action: string,
+  limit: number,
+  { findings, downgraded }: { findings: VerificationFinding[]; downgraded: DowngradedItem[] },
+  details?: Record<string, unknown>,
+) {
+  return {
+    structuredContent: {
+      truncated: findings.length > limit || downgraded.length > limit,
+      data: {
+        action,
+        ...details,
+        findingCount: findings.length,
+        findings: findings.slice(0, limit).map(findingRef),
+        downgradedCount: downgraded.length,
+        downgraded: downgraded.slice(0, limit).map(({ targetType, targetId, status, action }) => ({
+          targetType, targetId, status, action,
+        })),
+      },
+    },
+    content: [{ type: "text" as const, text: lines.join("\n") }],
+  };
+}
+
 function formatFindings(findings: VerificationFinding[], limit: number): string[] {
   return findings.slice(0, limit).map((f) => {
     const ev = f.evidencePath ? ` | evidence:${f.evidencePath}` : "";
@@ -21,11 +50,11 @@ function formatFindings(findings: VerificationFinding[], limit: number): string[
   });
 }
 
-function formatDowngraded(items: DowngradedItem[]): string[] {
+function formatDowngraded(items: DowngradedItem[], limit: number): string[] {
   if (items.length === 0) return [];
   return [
     `DOWNGRADED (${items.length}):`,
-    ...items.map((d) => `- ${d.targetType}:${d.targetId} [${d.status}] ${d.action}`),
+    ...items.slice(0, limit).map((d) => `- ${d.targetType}:${d.targetId} [${d.status}] ${d.action}`),
   ];
 }
 
@@ -85,9 +114,13 @@ export function registerVerifyToolPack(ctx: ToolPackContext): void {
           const lines = [
             `VERIFY_AUDIT | checked notes:${res.notesChecked} facts:${res.factsChecked} | verified:${res.verifiedCount} stale:${res.staleCount} drifted:${res.driftedCount} contradicted:${res.contradictedCount} | downgraded:${res.downgraded.length}`,
             ...formatFindings(res.findings, limit),
-            ...formatDowngraded(res.downgraded),
+            ...formatDowngraded(res.downgraded, limit),
           ];
-          return { content: [{ type: "text", text: lines.join("\n") }] };
+          return verificationResult(lines, args.action, limit, res, {
+            notesChecked: res.notesChecked, factsChecked: res.factsChecked,
+            verifiedCount: res.verifiedCount, staleCount: res.staleCount,
+            driftedCount: res.driftedCount, contradictedCount: res.contradictedCount,
+          });
         }
 
         if (args.action === "check_note") {
@@ -105,9 +138,11 @@ export function registerVerifyToolPack(ctx: ToolPackContext): void {
           const lines = [
             `VERIFY_NOTE [${res.noteId}] "${res.title}" | status:${res.status} | issues:${res.findings.length} | path:${res.path}`,
             ...formatFindings(res.findings, limit),
-            ...formatDowngraded(res.downgraded),
+            ...formatDowngraded(res.downgraded, limit),
           ];
-          return { content: [{ type: "text", text: lines.join("\n") }] };
+          return verificationResult(lines, args.action, limit, res, {
+            noteId: res.noteId, path: res.path, status: res.status,
+          });
         }
 
         if (args.action === "detect_contradictions") {
@@ -119,13 +154,16 @@ export function registerVerifyToolPack(ctx: ToolPackContext): void {
           const lines = [
             `CONTRADICTIONS | found:${res.findings.length} | downgraded:${res.downgraded.length}`,
             ...formatFindings(res.findings, limit),
-            ...formatDowngraded(res.downgraded),
+            ...formatDowngraded(res.downgraded, limit),
           ];
-          return { content: [{ type: "text", text: lines.join("\n") }] };
+          return verificationResult(lines, args.action, limit, res);
         }
 
         if (args.action === "downgrade_stale") {
-          if (args.repo_root || args.stale_days !== undefined) {
+          const existing = getVerificationSummary(engine.vdb.db, 1);
+          const hasRecordedIssues =
+            existing.staleCount + existing.driftedCount + existing.contradictedCount > 0;
+          if (!hasRecordedIssues || args.repo_root || args.stale_days !== undefined) {
             const res = auditVaultKnowledge(engine.vdb, {
               vaultRoot: engine.config.vaultRoot,
               project: args.project,
@@ -135,30 +173,20 @@ export function registerVerifyToolPack(ctx: ToolPackContext): void {
             });
             const lines = [
               `DOWNGRADE_STALE (fresh audit) | issues:${res.findings.length} | downgraded:${res.downgraded.length}`,
-              ...formatDowngraded(res.downgraded),
-              ...formatFindings(res.findings, Math.min(limit, 10)),
+              ...formatDowngraded(res.downgraded, limit),
+              ...formatFindings(res.findings, limit),
             ];
-            return { content: [{ type: "text", text: lines.join("\n") }] };
+            return verificationResult(lines, args.action, limit, res, { freshAudit: true });
           }
 
-          const existing = getVerificationSummary(engine.vdb.db, 1);
-          const hasRecordedIssues =
-            existing.staleCount + existing.driftedCount + existing.contradictedCount > 0;
-          const dg = hasRecordedIssues
-            ? downgradeStaleKnowledge(engine.vdb, { project: args.project })
-            : (() => {
-                const audit = auditVaultKnowledge(engine.vdb, {
-                  vaultRoot: engine.config.vaultRoot,
-                  project: args.project,
-                  autoDowngrade: true,
-                });
-                return { downgradedCount: audit.downgraded.length, items: audit.downgraded };
-              })();
+          const dg = downgradeStaleKnowledge(engine.vdb, { project: args.project });
           const lines = [
             `DOWNGRADE_STALE | downgraded:${dg.downgradedCount}`,
-            ...formatDowngraded(dg.items),
+            ...formatDowngraded(dg.items, limit),
           ];
-          return { content: [{ type: "text", text: lines.join("\n") }] };
+          return verificationResult(lines, args.action, limit, { findings: [], downgraded: dg.items }, {
+            freshAudit: false,
+          });
         }
 
         if (args.action === "request_refresh") {
@@ -209,6 +237,7 @@ export function registerVerifyToolPack(ctx: ToolPackContext): void {
           });
           const ev = rec.evidencePath ? ` | evidence:${rec.evidencePath}` : "";
           return {
+            structuredContent: { data: { action: args.action, ...findingRef(rec) } },
             content: [
               {
                 type: "text",
@@ -220,11 +249,13 @@ export function registerVerifyToolPack(ctx: ToolPackContext): void {
 
         // action === "report"
         const summary = getVerificationSummary(engine.vdb.db, limit);
-        const queue = collectRefreshRequests(engine.vdb.db, {
+        const queueLimit = Math.min(limit, 10);
+        const requests = collectRefreshRequests(engine.vdb.db, {
           project: args.project,
           staleDays: args.stale_days,
-          limit: Math.min(limit, 10),
+          limit: queueLimit + 1,
         });
+        const queue = requests.slice(0, queueLimit);
         const lines = [
           `VERIFY_REPORT | verified:${summary.verifiedCount} stale:${summary.staleCount} drifted:${summary.driftedCount} contradicted:${summary.contradictedCount} refresh_requested:${summary.refreshRequestedCount}`,
         ];
@@ -240,7 +271,22 @@ export function registerVerifyToolPack(ctx: ToolPackContext): void {
             );
           }
         }
-        return { content: [{ type: "text", text: lines.join("\n") }] };
+        const { recentIssues, ...counts } = summary;
+        const totalIssues = summary.staleCount + summary.driftedCount +
+          summary.contradictedCount + summary.refreshRequestedCount;
+        return {
+          structuredContent: {
+            truncated: recentIssues.length < totalIssues || requests.length > queueLimit,
+            data: {
+              action: args.action, ...counts,
+              recentIssues: recentIssues.map(findingRef),
+              queue: queue.map(({ targetType, targetId, priority, detectedAt }) => ({
+                targetType, targetId, priority, detectedAt,
+              })),
+            },
+          },
+          content: [{ type: "text", text: lines.join("\n") }],
+        };
       });
     },
   );

@@ -9,6 +9,7 @@ export type ToolContentBlock =
 
 export type ToolTextResult = {
   isError?: boolean;
+  structuredContent?: Record<string, unknown>;
   content: ToolContentBlock[];
   _crawl?: CrawlTrace;
 };
@@ -19,9 +20,9 @@ export interface ToolPackContext {
   readOnly: ToolAnnotations;
   mutating: ToolAnnotations;
   authIdentity: string | null;
-  runLogged: <T extends ToolTextResult>(
+  runLogged: (
     action: string,
     detail: string,
-    fn: () => Promise<T> | T,
-  ) => Promise<T>;
+    fn: () => Promise<ToolTextResult> | ToolTextResult,
+  ) => Promise<ToolTextResult>;
 }

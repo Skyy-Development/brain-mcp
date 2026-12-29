@@ -59,7 +59,7 @@ export function truncateToTokenBudget(
   continuationHint?: string,
 ): TruncationResult {
   const originalTokens = estimateTokens(text);
-  if (maxTokens <= 0) {
+  if (maxTokens < 1) {
     return { text: "", truncated: originalTokens > 0, originalTokens, keptTokens: 0 };
   }
   if (originalTokens <= maxTokens) {
@@ -71,44 +71,26 @@ export function truncateToTokenBudget(
     };
   }
 
-  const noticeTemplate = continuationHint
-    ? `\n...[truncated: ~{kept}/${originalTokens}t; ${continuationHint}]`
-    : `\n...[truncated: ~{kept}/${originalTokens}t]`;
-  const noticeReserve = estimateTokens(noticeTemplate) + 4;
-  const targetTokens = Math.max(12, maxTokens - noticeReserve);
-
-  // Binary search on character index using natural line/sentence breaks
-  const lines = text.split("\n");
-  const keptLines: string[] = [];
-  let usedTokens = 0;
-
-  for (const line of lines) {
-    const lineTokens = estimateTokens(line) + 1;
-    if (usedTokens + lineTokens > targetTokens) {
-      // If nothing kept yet, take a clean prefix of this first long line
-      if (keptLines.length === 0) {
-        const approxChars = Math.max(24, Math.floor(targetTokens * 3.5));
-        let slice = line.slice(0, approxChars);
-        const lastSpace = slice.lastIndexOf(" ");
-        if (lastSpace > approxChars * 0.6) {
-          slice = slice.slice(0, lastSpace);
-        }
-        keptLines.push(slice.trimEnd());
-        usedTokens = estimateTokens(keptLines[0] ?? "");
-      }
-      break;
-    }
-    keptLines.push(line);
-    usedTokens += lineTokens;
+  // Bound the complete result, including the continuation notice. Character
+  // ratios are unreliable for dense code, short words and non-Latin text.
+  const notice = (tokens: number) =>
+    `\n...[truncated: ~${tokens}/${originalTokens}t${continuationHint ? "; " + continuationHint : ""}]`;
+  const useHint = estimateTokens(notice(originalTokens)) <= maxTokens / 2;
+  const suffix = useHint ? notice(originalTokens) : maxTokens >= 12 ? "\n...[truncated]" : "…";
+  let low = 0;
+  let high = Math.min(text.length, Math.ceil(maxTokens * 8) + 4);
+  while (low < high) {
+    const mid = Math.ceil((low + high) / 2);
+    if (estimateTokens(text.slice(0, mid) + suffix) <= maxTokens) low = mid;
+    else high = mid - 1;
   }
-
-  const body = keptLines.join("\n").trimEnd();
-  const bodyTokens = estimateTokens(body);
-  const notice = continuationHint
-    ? `\n...[truncated: ~${bodyTokens}/${originalTokens}t; ${continuationHint}]`
-    : `\n...[truncated: ~${bodyTokens}/${originalTokens}t]`;
-
-  const combined = body + notice;
+  const lastLine = text.lastIndexOf("\n", low);
+  const lastSpace = text.lastIndexOf(" ", low);
+  if (lastLine >= low * 0.6) low = lastLine;
+  else if (lastSpace >= low * 0.6) low = lastSpace;
+  if (low && /[\uD800-\uDBFF]/.test(text[low - 1]!)) low--;
+  const body = text.slice(0, low).trimEnd();
+  const combined = body + (useHint ? notice(estimateTokens(body)) : suffix);
   return {
     text: combined,
     truncated: true,

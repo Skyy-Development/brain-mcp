@@ -1,10 +1,11 @@
 import fs from "node:fs";
 import path from "node:path";
 import { DEFAULT_CONFIG_TOML, loadVaultConfig } from "../core/config.js";
-import { atomicWriteFileSync, toPosixRelPath } from "../core/fs-atomic.js";
+import { atomicWriteFileSync, sha256, toPosixRelPath } from "../core/fs-atomic.js";
 import {
   appendToSectionInBody,
   generateNoteId,
+  normalizeTags,
   parseMarkdownNote,
   replaceBlockInBody,
   serializeNote,
@@ -47,7 +48,6 @@ import {
 } from "./cognition.js";
 import { EmbeddingStore } from "./embeddings.js";
 import {
-  buildAuthoritativeDeliverySummary,
   invalidateAtomicFact,
   listFacts,
   upsertAtomicFact,
@@ -56,7 +56,9 @@ import { queryKnowledgeGraph, type GraphNeighborhood } from "./graph.js";
 import {
   indexSingleFile,
   reindexVault,
-  removeFileFromIndex,
+  resolveAllLinksInTx,
+  upsertParsedNoteInTx,
+  walkVaultMarkdownFiles,
   type ReindexStats,
 } from "./indexer.js";
 import {
@@ -108,6 +110,7 @@ export interface BriefResult {
   scope: string;
   text: string;
   includedIds: string[];
+  includedFacts: FactRecord[];
   tokensServed: number;
   baselineTokens: number;
   truncated: boolean;
@@ -231,7 +234,12 @@ export class VaultEngine {
     if (fs.existsSync(absPath)) {
       indexSingleFile(this.vdb, this.config.vaultRoot, absPath);
     } else {
-      removeFileFromIndex(this.vdb, this.config.vaultRoot, absPath);
+      // Watchers can report unlink before add during a rename. Reconcile
+      // existing IDs before allowing a deletion to cascade to revision history.
+      const rel = toPosixRelPath(this.config.vaultRoot, absPath);
+      if (this.vdb.db.prepare("SELECT 1 FROM notes WHERE path = ?").get(rel)) {
+        reindexVault(this.vdb, this.config.vaultRoot);
+      }
     }
   }
 
@@ -276,10 +284,11 @@ export class VaultEngine {
     learn?: boolean;
   }): BriefResult {
     const start = performance.now();
-    const budget = Math.max(150, opts.budgetTokens ?? this.config.defaultBriefTokens);
+    const budget = opts.budgetTokens ?? this.config.defaultBriefTokens;
     const normProject = normalizeProjectSlug(opts.project) ?? undefined;
     const excludeSet = new Set(opts.excludeIds ?? []);
     excludeSet.add("idx-master");
+    excludeSet.add("idx-facts");
 
     const scopeLabel = normProject
       ? `project:${normProject}`
@@ -301,7 +310,11 @@ export class VaultEngine {
       includeArchived: false,
     }).filter((n) => n.status !== "superseded");
 
-    // 0. Always-on Letta-style pinned core notes first
+    // Put the current handoff ahead of verbose pinned notes and older context.
+    const checkpoint = activeNotes.find((n) => n.type === "checkpoint" && !seen.has(n.id));
+    addCandidate(checkpoint);
+
+    // Always-on pinned core notes
     const pinnedRows = this.vdb.db
       .prepare(
         normProject
@@ -318,12 +331,6 @@ export class VaultEngine {
 
     // 1. Project overview first
     addCandidate(activeNotes.find((n) => n.type === "project"));
-
-    // 2. Latest checkpoint
-    const checkpoints = activeNotes
-      .filter((n) => n.type === "checkpoint")
-      .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
-    addCandidate(checkpoints[0]);
 
     // 3. Topic-matched FTS hits prioritized ahead of generic decisions when topic is set
     const topicSnippets = new Map<string, string>();
@@ -354,10 +361,18 @@ export class VaultEngine {
       query: opts.topic,
       limit: 8,
     });
-    const fallbackFacts =
-      activeFacts.length > 0
-        ? activeFacts
-        : listFacts(this.vdb.db, { project: opts.project, limit: 6 });
+    const fallbackFacts = activeFacts.length
+      ? activeFacts
+      : listFacts(this.vdb.db, { project: normProject, limit: 6 });
+    // Recent unrelated facts or a topic filter must not bury the last known
+    // commit. Prefer project-local evidence to global facts.
+    const commitFacts = listFacts(this.vdb.db, { project: normProject, commitOnly: true, limit: 1 });
+    const latestCommit = commitFacts[0];
+    if (latestCommit) {
+      const prior = fallbackFacts.findIndex((f) => f.id === latestCommit.id);
+      if (prior >= 0) fallbackFacts.splice(prior, 1);
+      fallbackFacts.unshift(latestCommit);
+    }
 
     // 5. Fill remaining high-value evergreen / long-term / recent notes (demoting dormant noise)
     const memMap = getMemoryStateMap(this.vdb.db);
@@ -392,45 +407,33 @@ export class VaultEngine {
 
     const baselineTokens = picked.reduce((acc, n) => acc + n.tokenCount, 0);
 
-    if (picked.length === 0) {
-      const emptyMsg = `BRIEF ${scopeLabel} | 0 active notes found. Use vault_write() to record project overview, decisions, or checkpoints.`;
-      const served = estimateTokens(emptyMsg);
-      recordTelemetry(this.vdb.db, {
-        tool: "vault_brief",
-        agent: opts.agent,
-        tokensServed: served,
-        baselineTokens: served,
-        latencyMs: performance.now() - start,
-      });
-      return {
-        scope: scopeLabel,
-        text: emptyMsg,
-        includedIds: [],
-        tokensServed: served,
-        baselineTokens: served,
-        truncated: false,
-      };
+    const lines = [`BRIEF ${scopeLabel.slice(0, 64)} | notes:${picked.length} | facts:${fallbackFacts.length}`];
+    if (picked.length === 0 && !fallbackFacts.length) {
+      lines.push("0 active notes found. Use vault_write() to record project overview, decisions, or checkpoints.");
     }
 
-    const lines: string[] = [
-      `BRIEF ${scopeLabel} | notes:${picked.length} | facts:${fallbackFacts.length} | raw_baseline:~${baselineTokens}t`,
-    ];
-
-    if (fallbackFacts.length > 0) {
-      const deliveryTruth = buildAuthoritativeDeliverySummary(fallbackFacts);
-      if (deliveryTruth.lines.length > 0) {
-        lines.push("DELIVERY TRUTH (authoritative commit-pinned facts):");
-        lines.push(...deliveryTruth.lines);
-      }
-      lines.push("FACTS (active):");
+    // Reserve compact lines for the latest checkpoint and delivery evidence
+    // before spending the rest of the budget on detailed summaries.
+    let shortened = false;
+    const compact = (value: string, limit: number) => {
+      const summary = truncateToTokenBudget(value.replace(/\s+/g, " "), limit);
+      shortened ||= summary.truncated;
+      return summary.text.replace(/\n/g, " ");
+    };
+    if (checkpoint) {
+      const sha = [checkpoint.title, checkpoint.tldr, checkpoint.summary]
+        .join(" ").match(/\b[\da-f]{7,40}\b/i)?.[0];
+      const ref = sha ? ` @${sha.slice(0, 12)}` : "";
+      const summary = `${checkpoint.title} — ${checkpoint.tldr}`;
+      lines.push(`CHECKPOINT [${checkpoint.id}]${ref} rev:${checkpoint.rev} ${compact(summary, Math.max(15, Math.floor(budget / 6)))}`);
+    }
+    if (fallbackFacts.length) {
+      const delivery = fallbackFacts.some((f) => f.commitSha || f.stage !== "general");
+      lines.push(delivery ? "DELIVERY TRUTH / ACTIVE FACTS:" : "FACTS (active):");
       for (const f of fallbackFacts) {
-        const metaTag = [
-          f.stage && f.stage !== "general" ? f.stage : "",
-          f.commitSha ? `@${f.commitSha.slice(0, 7)}` : "",
-        ]
-          .filter(Boolean)
-          .join("|");
-        lines.push(`- [${f.id}]${metaTag ? ` (${metaTag})` : ""} ${f.entity}: ${f.fact}`);
+        const stage = f.stage !== "general" ? ` ${f.stage}` : "";
+        const sha = f.commitSha ? ` @${f.commitSha.slice(0, 12)}` : "";
+        lines.push(`- [${f.id}]${sha}${stage} ${f.entity}: ${f.fact}`);
       }
     }
 
@@ -445,7 +448,9 @@ export class VaultEngine {
       const n = picked[i]!;
       const tagStr = n.tags.length > 0 ? ` #${n.tags.slice(0, 4).join(" #")}` : "";
       const conflicts = summaryConflicts.get(n.id) ?? [];
-      if (i < 2 && (n.type === "project" || n.type === "checkpoint" || n.type === "summary")) {
+      if (n === checkpoint) {
+        if (n.summary && n.summary !== n.tldr) lines.push(`[${n.id}] ${n.summary}`);
+      } else if (i < 2 && (n.type === "project" || n.type === "summary")) {
         lines.push(`\n[${n.id}] ${n.title} (${n.type}|${n.status}|~${n.tokenCount}t|rev:${n.rev})${tagStr}`);
         lines.push(`tldr: ${n.tldr}`);
         if (n.summary && n.summary !== n.tldr) {
@@ -491,11 +496,12 @@ export class VaultEngine {
       latencyMs: performance.now() - start,
     });
 
-    // Record organic Hebbian activation across hydrated memories (skip when learn=false for audits)
-    if (opts.learn !== false && opts.agent !== "web-ui" && picked.length > 0) {
+    // Never learn an association with a note omitted by the budget.
+    const includedIds = picked.filter((n) => bounded.text.includes(`[${n.id}]`)).map((n) => n.id);
+    if (opts.learn !== false && opts.agent !== "web-ui" && includedIds.length > 0) {
       this.cognition.recordActivation(
         this.vdb,
-        picked.slice(0, 4).map((n) => n.id),
+        includedIds.slice(0, 4),
         0.75,
         () => setImmediate(() => { try { runSleepConsolidation(this, { trigger: "auto" }); } catch {} }),
       );
@@ -504,10 +510,11 @@ export class VaultEngine {
     return {
       scope: scopeLabel,
       text: bounded.text,
-      includedIds: picked.map((n) => n.id),
+      includedIds,
+      includedFacts: fallbackFacts.filter((f) => bounded.text.includes(`[${f.id}]`)),
       tokensServed: bounded.keptTokens,
       baselineTokens,
-      truncated: bounded.truncated,
+      truncated: shortened || bounded.truncated,
     };
   }
 
@@ -528,7 +535,7 @@ export class VaultEngine {
   }) {
     const start = performance.now();
     const depth = opts.depth ?? "snippets";
-    const maxTokens = Math.max(120, opts.maxTokens ?? this.config.defaultSearchTokens);
+    const maxTokens = opts.maxTokens ?? this.config.defaultSearchTokens;
     const res = searchVaultNotes(this.vdb.db, opts);
 
     const baselineTokens = res.hits.reduce((sum, h) => sum + h.note.tokenCount, 0);
@@ -581,6 +588,7 @@ export class VaultEngine {
     return {
       text: bounded.text,
       hits: res.hits,
+      retrieval: { mode: opts.mode ?? "fts", vectors: false, graph: false },
       totalMatched: res.totalMatched,
       tokensServed: bounded.keptTokens,
       baselineTokens,
@@ -620,6 +628,15 @@ export class VaultEngine {
     const mode = opts.mode ?? (this.embeddings.enabled ? "hybrid" : "fts");
     const normProject = normalizeProjectSlug(opts.project) ?? undefined;
 
+    if (mode === "semantic") {
+      if (!this.embeddings.enabled) {
+        throw Object.assign(new Error(
+          "Semantic search requires embeddings. Set VAULT_EMBEDDINGS=onnx and restart, or use mode=fts.",
+        ), { code: "EMBEDDINGS_DISABLED" });
+      }
+      if (!primaryQuery) throw new Error("Semantic search requires a query.");
+    }
+
     if (mode === "tags" || queryList.length === 0) {
       return this.search({ ...opts, project: normProject, query: primaryQuery, mode: mode === "tags" ? "tags" : "fts" });
     }
@@ -632,7 +649,7 @@ export class VaultEngine {
     const start = performance.now();
     const depth = opts.depth ?? "snippets";
     const limit = Math.max(1, Math.min(30, opts.limit ?? 10));
-    const maxTokens = Math.max(120, opts.maxTokens ?? this.config.defaultSearchTokens);
+    const maxTokens = opts.maxTokens ?? this.config.defaultSearchTokens;
     const excludeSet = new Set(opts.excludeIds ?? []);
     const filterOpts = {
       project: normProject,
@@ -668,7 +685,7 @@ export class VaultEngine {
 
     const useVectors = this.embeddings.enabled && (mode === "semantic" || mode === "hybrid");
     if (useVectors) {
-      await this.embeddings.syncMissing(this.vdb);
+      await this.embeddings.syncMissing(this.vdb, { includeArchived: opts.includeArchived });
     }
 
     const RRF_K = 60;
@@ -686,7 +703,7 @@ export class VaultEngine {
     >();
 
     // 1. Primary query-relevance signal: FTS5 BM25 magnitude + exact title/tldr coverage + RRF
-    for (const q of queryList) {
+    for (const q of mode === "semantic" ? [] : queryList) {
       const ftsRes = searchVaultNotes(this.vdb.db, {
         ...opts,
         project: normProject,
@@ -701,8 +718,7 @@ export class VaultEngine {
         const rrf = 1.0 / (RRF_K + idx + 1);
         const lex = lexicalCoverage(h.note);
         // Query-relevance-first: preserve strong FTS rank separation instead of flattening to RRF noise
-        const ftsWeight = mode === "semantic" && useVectors ? 0.45 : 1.0;
-        const contrib = ftsWeight * (normBm25 * 0.65 + lex * 0.3 + rrf * 6.0);
+        const contrib = normBm25 * 0.65 + lex * 0.3 + rrf * 6.0;
         const cur = fused.get(h.note.id);
         if (cur) {
           cur.directScore += contrib;
@@ -724,12 +740,7 @@ export class VaultEngine {
     // 2. Secondary semantic vector signal (re-ranked after lexical relevance in hybrid mode)
     if (useVectors) {
       const vecHits = await this.embeddings.searchVector(this.vdb.db, queryList.join(" "), {
-        project: normProject,
-        type: opts.type,
-        status: opts.status,
-        includeArchived: opts.includeArchived,
-        includeSuperseded: opts.includeSuperseded,
-        excludeIds: excludeSet,
+        ...filterOpts,
         limit: Math.max(20, limit * 2),
         minSimilarity: mode === "semantic" ? 0.16 : 0.24,
       });
@@ -737,9 +748,11 @@ export class VaultEngine {
       vecHits.forEach((vh, idx) => {
         const note = getNoteByIdOrPath(this.vdb.db, vh.noteId);
         if (!note || !matchesNoteFilters(note, filterOpts)) return;
-        const lex = lexicalCoverage(note);
-        const vecWeight = mode === "semantic" ? 0.9 : 0.42;
-        const vecContrib = vecWeight * (vh.similarity * 0.55 + lex * 0.25 + (1.0 / (RRF_K + idx + 1)) * 4.0);
+        // Pure semantic results expose cosine similarity, independent of
+        // word overlap, BM25 and graph connectivity.
+        const vecContrib = mode === "semantic"
+          ? vh.similarity
+          : 0.42 * (vh.similarity * 0.55 + lexicalCoverage(note) * 0.25 + 4 / (RRF_K + idx + 1));
         const existing = fused.get(note.id);
         if (existing) {
           existing.directScore += vecContrib;
@@ -764,7 +777,7 @@ export class VaultEngine {
       directCandidates.length > 0
         ? directCandidates[directCandidates.length - 1]!.directScore
         : 0;
-    const seeds = directCandidates.slice(0, 3);
+    const seeds = mode === "hybrid" ? directCandidates.slice(0, 3) : [];
     let edgesVisited = 0;
     const MAX_EXPANSION_EDGES = 60;
 
@@ -852,6 +865,7 @@ export class VaultEngine {
       lines.push(`NEXT: vault_read(id, level="summary") or vault_read(ids=[...], level="summary")`);
     }
 
+    if (mode === "hybrid" && !useVectors) lines[0] += " | vectors:disabled";
     const bounded = truncateToTokenBudget(lines.join("\n"), maxTokens, "narrow query or lower limit");
     recordTelemetry(this.vdb.db, {
       tool: "vault_search",
@@ -864,6 +878,7 @@ export class VaultEngine {
     return {
       text: bounded.text,
       hits: ranked,
+      retrieval: { mode, vectors: useVectors, model: useVectors ? this.config.embeddingModel : null, graph: mode === "hybrid" },
       totalMatched: fused.size,
       tokensServed: bounded.keptTokens,
       baselineTokens,
@@ -898,23 +913,25 @@ export class VaultEngine {
     const missingFromBase = hybridRes.hits.filter((h) => !base.includedIds.includes(h.note.id));
     if (missingFromBase.length === 0) return base;
 
-    const extra = missingFromBase
-      .slice(0, 3)
+    const additions = missingFromBase.slice(0, 3);
+    const extra = additions
       .map(
         (h) =>
           `- [${h.note.id}] ${h.note.title} (${h.matchSource}|~${h.note.tokenCount}t|rev:${h.note.rev}) — ${h.note.tldr}`,
       )
       .join("\n");
     const merged = `${base.text}\n\nSEMANTIC/GRAPH MATCHES:\n${extra}`;
-    const budget = Math.max(150, opts.budgetTokens ?? this.config.defaultBriefTokens);
+    const budget = opts.budgetTokens ?? this.config.defaultBriefTokens;
     const bounded = truncateToTokenBudget(merged, budget, "call vault_read(id, level='summary')");
     return {
       ...base,
       text: bounded.text,
-      includedIds: [...base.includedIds, ...missingFromBase.map((h) => h.note.id)],
+      includedIds: [...base.includedIds, ...additions.map((h) => h.note.id)]
+        .filter((id) => bounded.text.includes(`[${id}]`)),
+      includedFacts: base.includedFacts.filter((f) => bounded.text.includes(`[${f.id}]`)),
       tokensServed: bounded.keptTokens,
-      baselineTokens: base.baselineTokens + missingFromBase.reduce((s, h) => s + h.note.tokenCount, 0),
-      truncated: bounded.truncated,
+      baselineTokens: base.baselineTokens + additions.reduce((s, h) => s + h.note.tokenCount, 0),
+      truncated: base.truncated || bounded.truncated,
     };
   }
 
@@ -928,14 +945,21 @@ export class VaultEngine {
     supersedesId?: string;
     confidence?: number;
   }): { record: FactRecord; created: boolean } {
-    return upsertAtomicFact(this.vdb, this.config.vaultRoot, opts);
+    const guard = (value: string) => applySecretPolicy(value, this.config.secretPolicy).content;
+    return upsertAtomicFact(this.vdb, this.config.vaultRoot, {
+      ...opts,
+      entity: guard(opts.entity),
+      fact: guard(opts.fact),
+      commitSha: opts.commitSha && guard(opts.commitSha),
+      project: opts.project && guard(opts.project),
+    });
   }
 
   invalidateFact(factId: string, supersededBy?: string): boolean {
     return invalidateAtomicFact(this.vdb, this.config.vaultRoot, factId, supersededBy);
   }
 
-  listFacts(opts?: { project?: string | null; entity?: string; query?: string; includeExpired?: boolean; limit?: number }): FactRecord[] {
+  listFacts(opts?: { project?: string | null; entity?: string; query?: string; stage?: DeliveryStage; includeExpired?: boolean; limit?: number }): FactRecord[] {
     return listFacts(this.vdb.db, opts);
   }
 
@@ -957,16 +981,19 @@ export class VaultEngine {
     const start = performance.now();
     const note = getNoteByIdOrPath(this.vdb.db, opts.id);
     if (!note) {
-      throw new Error(`Note not found: "${opts.id}". Use vault_search() to find valid note IDs.`);
+      throw Object.assign(new Error(`Note not found: "${opts.id}". Use vault_search() to find valid note IDs.`), {
+        code: "NOTE_NOT_FOUND",
+      });
     }
 
     const level: ReadLevel = opts.level ?? (opts.sections || opts.lineRange ? "section" : "summary");
-    const maxTokens = Math.max(100, opts.maxTokens ?? this.config.defaultReadTokens);
+    const maxTokens = opts.maxTokens ?? this.config.defaultReadTokens;
 
     // 304 Delta cache short-circuit
-    if (opts.ifChangedSinceRev !== undefined && opts.ifChangedSinceRev >= note.rev) {
+    if (opts.ifChangedSinceRev !== undefined && opts.ifChangedSinceRev === note.rev) {
       const msg = `304 UNCHANGED [${note.id}] rev:${note.rev}`;
-      const served = estimateTokens(msg);
+      const bounded = truncateToTokenBudget(msg, maxTokens);
+      const served = bounded.keptTokens;
       recordTelemetry(this.vdb.db, {
         tool: "vault_read",
         agent: opts.agent,
@@ -982,10 +1009,10 @@ export class VaultEngine {
         sections: [],
         linksOut: [],
         linksIn: [],
-        content: msg,
+        content: bounded.text,
         tokensServed: served,
         baselineTokens: note.tokenCount,
-        truncated: false,
+        truncated: bounded.truncated,
       };
     }
 
@@ -1143,6 +1170,84 @@ export class VaultEngine {
     };
   }
 
+  private writeGuard(warnings: string[]) {
+    return (value: string): string => {
+      const result = applySecretPolicy(value, this.config.secretPolicy);
+      if (result.findings.length) {
+        warnings.push(`Secret guard (${this.config.secretPolicy}): ${result.findings.length} finding(s) handled.`);
+      }
+      return result.content;
+    };
+  }
+
+  private persistNote(
+    existing: NoteRecord | null,
+    relPath: string,
+    fm: NoteFrontmatter,
+    body: string,
+  ) {
+    // All vault writers share the SQLite write lock. Validate the snapshot
+    // under that lock before publishing, including edits the watcher hasn't seen.
+    return this.vdb.withTransaction(() => {
+      const { db } = this.vdb;
+      const absPath = assertInsideVault(this.config.vaultRoot, relPath);
+      const current = getNoteByIdOrPath(db, fm.id);
+      const newPath = existing?.path !== relPath;
+      if (!existing && current) {
+        throw new Error(`Note ID "${fm.id}" already exists. Re-read it before editing.`);
+      }
+      if (newPath && (fs.existsSync(absPath) || getNoteByIdOrPath(db, relPath))) {
+        throw new Error(`Note already exists: "${relPath}". Use its existing ID to update it.`);
+      }
+
+      let previousRaw: string | undefined;
+      let oldAbs: string | undefined;
+      let mode: number | undefined;
+      let rev = 1;
+      if (existing) {
+        if (current && current.rev !== existing.rev) {
+          throw new ConflictError(existing.id, existing.rev, current.rev);
+        }
+        if (!current || current.path !== existing.path || current.contentHash !== existing.contentHash) {
+          throw new Error(`Note "${existing.id}" changed during editing. Re-read it and retry.`);
+        }
+        oldAbs = assertInsideVault(this.config.vaultRoot, existing.path);
+        previousRaw = fs.readFileSync(oldAbs, "utf8");
+        mode = fs.statSync(oldAbs).mode & 0o777;
+        if (sha256(previousRaw.replace(/\r\n?/g, "\n")) !== existing.contentHash) {
+          throw new Error(`Note "${existing.id}" changed on disk. Reindex and re-read it before editing.`);
+        }
+
+        // Imported notes may have no snapshots yet. External editors can also
+        // restore older revisions. Preserve the original and never reuse a number.
+        db.prepare("INSERT OR IGNORE INTO note_revisions (note_id, rev, content, author, created_at) VALUES (?, ?, ?, ?, ?)")
+          .run(existing.id, existing.rev, previousRaw, existing.author, existing.updatedAt);
+        const latest = db.prepare("SELECT MAX(rev) AS rev FROM note_revisions WHERE note_id = ?")
+          .get(existing.id) as { rev: number };
+        rev = latest.rev + 1;
+      }
+
+      const serialized = serializeNote({ ...fm, rev }, body, previousRaw);
+      const parsed = parseMarkdownNote(relPath, serialized);
+      upsertParsedNoteInTx(this.vdb, parsed);
+      resolveAllLinksInTx(this.vdb);
+      db.prepare("INSERT INTO note_revisions (note_id, rev, content, author, created_at) VALUES (?, ?, ?, ?, ?)")
+        .run(fm.id, rev, serialized, fm.author, fm.updated);
+
+      // Finish fallible database work first. A failed publication rolls back the index.
+      atomicWriteFileSync(absPath, serialized, { exclusive: newPath, mode });
+      if (newPath && oldAbs) {
+        try {
+          fs.unlinkSync(oldAbs);
+        } catch (error) {
+          fs.unlinkSync(absPath);
+          throw error;
+        }
+      }
+      return parsed;
+    });
+  }
+
   write(opts: {
     id?: string;
     title: string;
@@ -1160,9 +1265,17 @@ export class VaultEngine {
     force?: boolean;
   }): WriteResult {
     const start = performance.now();
-    const type: NoteType = opts.type ?? "note";
-    const status: NoteStatus = opts.status ?? (type === "concept" ? "evergreen" : "active");
-    const project = opts.project ? slugify(opts.project, 48) : null;
+    const warnings: string[] = [];
+    const guard = this.writeGuard(warnings);
+    const title = guard(opts.title.trim());
+    if (!title) throw new Error("A non-empty title is required.");
+    const requestedId = opts.id?.trim();
+    const existing = requestedId ? getNoteByIdOrPath(this.vdb.db, requestedId) : null;
+    const type = opts.type ?? existing?.type ?? "note";
+    const status = opts.status ?? existing?.status ?? (type === "concept" ? "evergreen" : "active");
+    let project = existing?.project ?? null;
+    if (opts.project !== undefined) project = opts.project ? slugify(guard(opts.project), 48) : null;
+    else if (!existing && type === "project") project = slugify(title, 40);
     const autoTldr =
       opts.tldr?.trim() ||
       opts.summary?.[0]?.replace(/^[-*]\s*/, "").trim() ||
@@ -1170,17 +1283,14 @@ export class VaultEngine {
         .split("\n")
         .map((l) => l.trim())
         .find((l) => l.length >= 12 && !l.startsWith("#") && !l.startsWith("```")) ||
-      opts.title.trim();
-    const cleanTldr = autoTldr.slice(0, 200);
+      title;
+    const cleanTldr = guard(autoTldr).slice(0, 200);
     const nowIso = new Date().toISOString();
-    const warnings: string[] = [];
 
-    // Resolve existing or create fresh unique ID
-    const existing = opts.id ? getNoteByIdOrPath(this.vdb.db, opts.id) : null;
     if (!existing && !opts.force) {
       const dup = findNearDuplicateNote(
         this.vdb.db,
-        opts.title,
+        title,
         cleanTldr,
         this.config.nearDuplicateThreshold,
       );
@@ -1189,12 +1299,15 @@ export class VaultEngine {
       }
     }
 
-    let id = existing?.id ?? opts.id?.trim();
+    let id = existing?.id ?? requestedId;
+    if (!existing && id && (/[\\/\r\n]/.test(id) || guard(id) !== id)) {
+      throw new Error("A new note ID must be a single identifier without secrets or path separators.");
+    }
     if (!id) {
-      let candidate = generateNoteId(type, opts.title);
+      let candidate = generateNoteId(type, title);
       let attempt = 2;
       while (getNoteByIdOrPath(this.vdb.db, candidate)) {
-        candidate = generateNoteId(type, opts.title, String(attempt++));
+        candidate = generateNoteId(type, title, String(attempt++));
       }
       id = candidate;
     }
@@ -1221,77 +1334,52 @@ export class VaultEngine {
       }
     }
 
-    const rawBody = bodyParts.join("\n\n");
-
-    // Pre-write secret guard across title + tldr + body
-    const guardBody = applySecretPolicy(rawBody, this.config.secretPolicy);
-    const guardTldr = applySecretPolicy(cleanTldr, this.config.secretPolicy);
-    if (guardBody.findings.length > 0 || guardTldr.findings.length > 0) {
-      warnings.push(
-        `Secret guard (${this.config.secretPolicy}): ${guardBody.findings.length + guardTldr.findings.length} finding(s) handled.`,
-      );
-    }
+    const rawBody = guard(bodyParts.join("\n\n"));
+    // Check the entire request before publishing a note or any of its facts.
+    const facts = (opts.facts ?? []).map((item) => ({
+      entity: typeof item === "string" ? (project ?? title.slice(0, 32)) : guard(item.entity),
+      fact: guard(typeof item === "string" ? item : item.fact),
+    }));
 
     const relPath =
       existing?.path ??
       routeNoteRelativePath({
         id,
         type,
-        title: opts.title,
+        title,
         project,
         createdIso: nowIso,
       });
 
-    const absPath = assertInsideVault(this.config.vaultRoot, relPath);
-
     const frontmatter: NoteFrontmatter = {
       id,
-      title: opts.title.trim(),
+      title,
       type,
       status,
       project,
-      tags: Array.from(
-        new Set((opts.tags ?? []).map((t) => t.trim().toLowerCase().replace(/^#/, "")).filter(Boolean)),
-      ),
-      tldr: guardTldr.content,
+      tags: opts.tags ? normalizeTags(opts.tags.map(guard)) : existing?.tags ?? [],
+      tldr: cleanTldr,
       created: existing?.createdAt ?? nowIso,
       updated: nowIso,
-      author: opts.author ?? "agent:mcp",
+      author: guard(opts.author ?? "agent:mcp"),
       rev: existing ? existing.rev + 1 : 1,
       superseded_by: existing?.supersededBy ?? null,
-      expires_at: opts.expiresAt ?? existing?.expiresAt ?? null,
+      expires_at: opts.expiresAt === undefined ? existing?.expiresAt ?? null : opts.expiresAt,
     };
 
-    const fullMarkdown = serializeNote(frontmatter, guardBody.content);
-    atomicWriteFileSync(absPath, fullMarkdown);
-    const parsed = indexSingleFile(this.vdb, this.config.vaultRoot, absPath);
-    try {
-      this.vdb.db
-        .prepare(
-          "INSERT OR REPLACE INTO note_revisions (note_id, rev, content, author, created_at) VALUES (?, ?, ?, ?, ?)",
-        )
-        .run(id, frontmatter.rev, fullMarkdown, frontmatter.author, nowIso);
-    } catch {
-      // non-fatal revision snapshot
-    }
-
-    if (opts.facts && opts.facts.length > 0) {
-      for (const item of opts.facts) {
-        const entity = typeof item === "string" ? (project ?? opts.title.slice(0, 32)) : item.entity;
-        const factText = typeof item === "string" ? item : item.fact;
-        const guardedFact = applySecretPolicy(factText, this.config.secretPolicy).content;
-        this.addFact({ entity, fact: guardedFact, project, sourceNote: id });
-      }
+    const parsed = this.persistNote(existing, relPath, frontmatter, rawBody);
+    for (const fact of facts) {
+      this.addFact({ ...fact, project, sourceNote: id });
     }
 
     if (id !== "idx-master") {
       this.maybeRegenerateMasterIndex();
     }
 
-    const tokenCount = parsed?.tokenCount ?? estimateTokens(fullMarkdown);
+    const tokenCount = parsed.tokenCount;
     recordTelemetry(this.vdb.db, {
       tool: "vault_write",
-      agent: opts.author,
+      agent: frontmatter.author,
       tokensServed: 35,
       baselineTokens: tokenCount,
       latencyMs: performance.now() - start,
@@ -1308,8 +1396,8 @@ export class VaultEngine {
 
     return {
       id,
-      path: toPosixRelPath(this.config.vaultRoot, absPath),
-      rev: frontmatter.rev,
+      path: parsed.relativePath,
+      rev: parsed.frontmatter.rev,
       tokenCount,
       created: !existing,
       warnings,
@@ -1344,40 +1432,37 @@ export class VaultEngine {
 
     const absPath = assertInsideVault(this.config.vaultRoot, existing.path);
     const raw = fs.readFileSync(absPath, "utf8");
-    const parsed = parseMarkdownNote(existing.path, raw);
+    const parsed = parseMarkdownNote(existing.path, raw, existing.createdAt);
     const fm: NoteFrontmatter = { ...parsed.frontmatter };
     let nextBody = parsed.body;
     const warnings: string[] = [];
+    const guard = this.writeGuard(warnings);
 
-    if (opts.op === "upsert_section") {
-      if (!opts.target) throw new Error(`vault_patch(op="upsert_section") requires target heading.`);
-      const guard = applySecretPolicy(opts.content ?? "", this.config.secretPolicy);
-      if (guard.findings.length > 0) warnings.push(`Secret guard handled ${guard.findings.length} match(es).`);
-      nextBody = upsertSectionInBody(nextBody, opts.target, guard.content).body;
-    } else if (opts.op === "append_section") {
-      if (!opts.target) throw new Error(`vault_patch(op="append_section") requires target heading.`);
-      const guard = applySecretPolicy(opts.content ?? "", this.config.secretPolicy);
-      if (guard.findings.length > 0) warnings.push(`Secret guard handled ${guard.findings.length} match(es).`);
-      nextBody = appendToSectionInBody(nextBody, opts.target, guard.content).body;
+    if (opts.content === undefined &&
+        (opts.op === "upsert_section" || opts.op === "append_section" || opts.op === "replace_block")) {
+      throw new Error(`vault_patch(op="${opts.op}") requires content. Use an explicit empty string for deletion.`);
+    }
+    if (opts.op === "upsert_section" || opts.op === "append_section") {
+      if (!opts.target) throw new Error(`vault_patch(op="${opts.op}") requires target heading.`);
+      const edit = opts.op === "upsert_section" ? upsertSectionInBody : appendToSectionInBody;
+      nextBody = edit(nextBody, guard(opts.target), guard(opts.content ?? "")).body;
     } else if (opts.op === "replace_block") {
       if (!opts.target) throw new Error(`vault_patch(op="replace_block") requires exact target block.`);
-      const guard = applySecretPolicy(opts.content ?? "", this.config.secretPolicy);
-      if (guard.findings.length > 0) warnings.push(`Secret guard handled ${guard.findings.length} match(es).`);
-      nextBody = replaceBlockInBody(nextBody, opts.target, guard.content);
+      nextBody = replaceBlockInBody(nextBody, opts.target, guard(opts.content ?? ""));
     } else if (opts.op === "update_meta") {
-      if (opts.meta?.title) fm.title = opts.meta.title.trim();
+      if (opts.meta?.title !== undefined) {
+        fm.title = guard(opts.meta.title.trim());
+        if (!fm.title) throw new Error("A non-empty title is required.");
+      }
       if (opts.meta?.status) fm.status = opts.meta.status;
       if (opts.meta?.project !== undefined) {
-        fm.project = opts.meta.project ? slugify(opts.meta.project, 48) : null;
+        fm.project = opts.meta.project ? slugify(guard(opts.meta.project), 48) : null;
       }
       if (opts.meta?.tags) {
-        fm.tags = Array.from(
-          new Set(opts.meta.tags.map((t) => t.trim().toLowerCase().replace(/^#/, "")).filter(Boolean)),
-        );
+        fm.tags = normalizeTags(opts.meta.tags.map(guard));
       }
       if (opts.meta?.tldr) {
-        const g = applySecretPolicy(opts.meta.tldr.trim().slice(0, 200), this.config.secretPolicy);
-        fm.tldr = g.content;
+        fm.tldr = guard(opts.meta.tldr.trim()).slice(0, 200);
       }
       if (opts.meta?.expiresAt !== undefined) {
         fm.expires_at = opts.meta.expiresAt;
@@ -1388,7 +1473,7 @@ export class VaultEngine {
         throw new Error(`vault_patch(op="supersede") requires supersededBy (or target) note ID.`);
       }
       fm.status = "superseded";
-      fm.superseded_by = replacementId.replace(/^\[\[|\]\]$/g, "").trim();
+      fm.superseded_by = guard(replacementId).replace(/^\[\[|\]\]$/g, "").trim();
       nextBody = appendToSectionInBody(
         nextBody,
         "Superseded Notice",
@@ -1396,32 +1481,19 @@ export class VaultEngine {
       ).body;
     }
 
-    fm.rev = existing.rev + 1;
     fm.updated = new Date().toISOString();
-    if (opts.author) fm.author = opts.author;
+    if (opts.author) fm.author = guard(opts.author);
 
-    const serialized = serializeNote(fm, nextBody);
-    atomicWriteFileSync(absPath, serialized);
-    const updated = indexSingleFile(this.vdb, this.config.vaultRoot, absPath);
-    try {
-      this.vdb.db
-        .prepare(
-          "INSERT OR REPLACE INTO note_revisions (note_id, rev, content, author, created_at) VALUES (?, ?, ?, ?, ?)",
-        )
-        .run(existing.id, fm.rev, serialized, fm.author, fm.updated);
-    } catch {
-      // non-fatal revision snapshot
-    }
-
+    const updated = this.persistNote(existing, existing.path, fm, nextBody);
     if (existing.id !== "idx-master") {
       this.maybeRegenerateMasterIndex();
     }
 
-    const fullTokens = updated?.tokenCount ?? estimateTokens(serialized);
+    const fullTokens = updated.tokenCount;
     const patchTokens = estimateTokens(opts.content ?? JSON.stringify(opts.meta ?? {}));
     recordTelemetry(this.vdb.db, {
       tool: "vault_patch",
-      agent: opts.author,
+      agent: fm.author,
       tokensServed: patchTokens + 25,
       baselineTokens: Math.max(fullTokens, patchTokens + 25),
       latencyMs: performance.now() - start,
@@ -1441,7 +1513,7 @@ export class VaultEngine {
     return {
       id: existing.id,
       path: existing.path,
-      rev: fm.rev,
+      rev: updated.frontmatter.rev,
       tokenCount: fullTokens,
       created: false,
       warnings,
@@ -1541,29 +1613,28 @@ export class VaultEngine {
   archiveNote(id: string): { id: string; oldPath: string; newPath: string } {
     const note = getNoteByIdOrPath(this.vdb.db, id);
     if (!note) throw new Error(`Note not found: "${id}"`);
-    if (note.isArchived) return { id: note.id, oldPath: note.path, newPath: note.path };
+    if (note.path.startsWith("99_ARCHIVE/")) return { id: note.id, oldPath: note.path, newPath: note.path };
 
     const oldAbs = assertInsideVault(this.config.vaultRoot, note.path);
     const subdir = note.type === "checkpoint" ? "sessions" : "superseded";
-    const newRel = path.posix.join("99_ARCHIVE", subdir, path.posix.basename(note.path));
-    const newAbs = assertInsideVault(this.config.vaultRoot, newRel);
+    const { name, ext } = path.posix.parse(note.path);
+    const base = path.posix.join("99_ARCHIVE", subdir, name);
+    let newRel = base + ext;
+    let suffix = 2;
+    while (
+      fs.existsSync(assertInsideVault(this.config.vaultRoot, newRel)) ||
+      getNoteByIdOrPath(this.vdb.db, newRel)
+    ) {
+      newRel = `${base}-${suffix++}${ext}`;
+    }
 
     const raw = fs.readFileSync(oldAbs, "utf8");
-    const parsed = parseMarkdownNote(note.path, raw);
-    const fm: NoteFrontmatter = {
+    const parsed = parseMarkdownNote(note.path, raw, note.createdAt);
+    this.persistNote(note, newRel, {
       ...parsed.frontmatter,
       status: "archived",
       updated: new Date().toISOString(),
-      rev: parsed.frontmatter.rev + 1,
-    };
-    const nextContent = serializeNote(fm, parsed.body);
-
-    atomicWriteFileSync(newAbs, nextContent);
-    if (oldAbs !== newAbs && fs.existsSync(oldAbs)) {
-      fs.unlinkSync(oldAbs);
-    }
-    removeFileFromIndex(this.vdb, this.config.vaultRoot, oldAbs);
-    indexSingleFile(this.vdb, this.config.vaultRoot, newAbs);
+    }, parsed.body);
 
     return { id: note.id, oldPath: note.path, newPath: newRel };
   }
@@ -1582,6 +1653,9 @@ export class VaultEngine {
     }
 
     if (opts.action === "reindex") {
+      if (dryRun) {
+        return { action: "reindex", dryRun, scanned: walkVaultMarkdownFiles(this.config.vaultRoot).length };
+      }
       const stats = this.reindex(true);
       return { action: "reindex", ...stats };
     }
@@ -1642,41 +1716,57 @@ export class VaultEngine {
         };
       }
 
-      const bullets = candidates.map(
-        (c) => `- **${c.updatedAt.slice(0, 10)} [${c.id}] ${c.title}**: ${c.tldr}`,
-      );
-      const rollupProject = opts.project ?? candidates[0]?.project ?? null;
-      const rollupId = rollupProject
-        ? `sum-${slugify(rollupProject, 28)}-rollup`
-        : `sum-sessions-${new Date().toISOString().slice(0, 7)}`;
+      const groups = new Map<string | null, NoteRecord[]>();
+      for (const note of candidates) {
+        const group = groups.get(note.project) ?? [];
+        group.push(note);
+        groups.set(note.project, group);
+      }
+      const rollupIds: string[] = [];
+      let rollupTokens = 0;
+      for (const [rollupProject, group] of groups) {
+        const bullets = group.map(
+          (c) => `- **${c.updatedAt.slice(0, 10)} [${c.id}] ${c.title}**: ${c.tldr}`,
+        );
+        const rollupId = rollupProject
+          ? `sum-${rollupProject}-rollup`
+          : `sum-sessions-${new Date().toISOString().slice(0, 7)}`;
 
-      const existingRollup = getNoteByIdOrPath(this.vdb.db, rollupId);
-      const sectionHeading = `Compacted ${new Date().toISOString().slice(0, 10)}`;
+        const existingRollup = getNoteByIdOrPath(this.vdb.db, rollupId);
+        const sectionHeading = `Compacted ${new Date().toISOString().slice(0, 10)}`;
 
-      if (existingRollup) {
-        this.patch({
-          id: existingRollup.id,
-          op: "append_section",
-          target: sectionHeading,
-          content: bullets.join("\n"),
-          author: "system:compactor",
-        });
-      } else {
-        this.write({
-          id: rollupId,
-          title: rollupProject
-            ? `${rollupProject} — Session Rollup`
-            : `Session Rollup (${new Date().toISOString().slice(0, 7)})`,
-          type: "summary",
-          status: "active",
-          project: rollupProject,
-          tags: ["rollup", "compacted", ...(rollupProject ? [rollupProject] : [])],
-          tldr: `Compacted digest of ${candidates.length} historical session checkpoints.`,
-          summary: bullets.slice(0, 5),
-          body: `## ${sectionHeading}\n${bullets.join("\n")}`,
-          author: "system:compactor",
-          force: true,
-        });
+        if (existingRollup) {
+          if (existingRollup.project !== rollupProject || existingRollup.type !== "summary" ||
+              existingRollup.isArchived || !existingRollup.tags.includes("rollup")) {
+            throw new Error(`Cannot compact into unrelated or archived note "${rollupId}".`);
+          }
+          this.patch({
+            id: existingRollup.id,
+            op: "append_section",
+            target: sectionHeading,
+            content: bullets.join("\n"),
+            author: "system:compactor",
+          });
+        } else {
+          this.write({
+            id: rollupId,
+            title: rollupProject
+              ? `${rollupProject} — Session Rollup`
+              : `Session Rollup (${new Date().toISOString().slice(0, 7)})`,
+            type: "summary",
+            status: "active",
+            project: rollupProject,
+            tags: ["rollup", "compacted", ...(rollupProject ? [rollupProject] : [])],
+            tldr: `Compacted digest of ${group.length} historical session checkpoints.`,
+            summary: bullets.slice(0, 5),
+            body: `## ${sectionHeading}\n${bullets.join("\n")}`,
+            author: "system:compactor",
+            force: true,
+          });
+        }
+
+        rollupIds.push(rollupId);
+        rollupTokens += getNoteByIdOrPath(this.vdb.db, rollupId)?.tokenCount ?? 0;
       }
 
       const archived: string[] = [];
@@ -1687,14 +1777,13 @@ export class VaultEngine {
       if (this.config.autoRegenIndex) this.regenerateMasterIndex();
 
       const beforeTokens = candidates.reduce((s, c) => s + c.tokenCount, 0);
-      const afterNote = getNoteByIdOrPath(this.vdb.db, rollupId);
       return {
         action: "compact_sessions",
         dryRun: false,
-        rollupId,
+        ...(rollupIds.length === 1 ? { rollupId: rollupIds[0] } : { rollupIds }),
         archivedIds: archived,
         tokensBefore: beforeTokens,
-        rollupTokens: afterNote?.tokenCount ?? 0,
+        rollupTokens,
       };
     }
 

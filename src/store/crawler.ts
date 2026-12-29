@@ -89,6 +89,7 @@ export interface CrawlResult {
   frontier: CrawlFrontierNode[];
   trace: CrawlTrace;
   text: string;
+  truncated: boolean;
   tokensServed: number;
   baselineTokens: number;
   edgesEvaluated?: number;
@@ -188,6 +189,7 @@ export function crawlVaultBrain(engine: VaultEngine, opts: CrawlOptions): CrawlR
         steps: [],
       },
       text: bounded.text,
+      truncated: bounded.truncated,
       tokensServed: bounded.keptTokens,
       baselineTokens: bounded.keptTokens,
       edgesEvaluated: 0,
@@ -596,6 +598,7 @@ export function crawlVaultBrain(engine: VaultEngine, opts: CrawlOptions): CrawlR
     frontier,
     trace,
     text: bounded.text,
+    truncated: bounded.truncated,
     tokensServed: bounded.keptTokens,
     baselineTokens,
     edgesEvaluated,

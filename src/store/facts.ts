@@ -32,7 +32,9 @@ function normalizeDeliveryStage(raw?: string | null): DeliveryStage {
  * pushed/published artifacts with live production deployment.
  */
 export function inferDeliveryStage(text: string): DeliveryStage {
-  const positiveText = text.replace(NEGATED_STAGE_PHRASE_RE, " ");
+  const positiveText = text
+    .replace(/\b(?:not\s+(?:yet\s+)?|never\s+|un)deployed\s+(?:in|to|on)\s+production\b/gi, " ")
+    .replace(NEGATED_STAGE_PHRASE_RE, " ");
 
   if (
     /\b(?:deployed|running\s+live|live\s+(?:in\s+prod(?:uction)?|deployment|on\s+\S+|service|endpoint|now)|(?:is|are|now)\s+live\b|(?:in|to|on)\s+production\b|production\s+(?:deploy(?:ed|ment)?|live|rollout))\b/i.test(
@@ -48,11 +50,7 @@ export function inferDeliveryStage(text: string): DeliveryStage {
   ) {
     return "published";
   }
-  const hasPushedNeg = /\b(?:unpushed|not\s+(?:yet\s+)?pushed|local[\s-]+only)\b/i.test(text);
-  if (
-    /\b(?:pushed|merged\b[^.!?;,\n]{0,40}\b(?:to|into)\s+(?:main|master))\b/i.test(positiveText) ||
-    (!hasPushedNeg && /\bcommitted\b/i.test(positiveText))
-  ) {
+  if (/\b(?:pushed|merged\b[^.!?;,\n]{0,40}\b(?:to|into)\s+(?:main|master))\b/i.test(positiveText)) {
     return "pushed";
   }
   if (
@@ -156,6 +154,7 @@ export function listFacts(
     query?: string;
     stage?: DeliveryStage;
     includeExpired?: boolean;
+    commitOnly?: boolean;
     limit?: number;
   },
 ): FactRecord[] {
@@ -179,25 +178,24 @@ export function listFacts(
     params.push(normalizeDeliveryStage(opts.stage));
   }
 
+  if (opts?.commitOnly) clauses.push("commit_sha IS NOT NULL AND commit_sha != ''");
   const where = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
-  const rows = db
-    .prepare(`SELECT * FROM facts ${where} ORDER BY updated_at DESC LIMIT ?`)
-    .all(...params, Math.max(1, Math.min(500, opts?.limit ?? 30))) as unknown as RawFactRow[];
-
-  let mapped = rows.map(mapFact);
-  if (opts?.query?.trim()) {
-    const terms = opts.query
-      .toLowerCase()
-      .split(/[^a-z0-9]+/)
-      .filter((t) => t.length >= 2);
-    if (terms.length > 0) {
-      mapped = mapped.filter((f) => {
-        const hay = `${f.entity} ${f.fact} ${f.stage} ${f.commitSha ?? ""}`.toLowerCase();
-        return terms.some((t) => hay.includes(t));
-      });
+  const terms = opts?.query?.toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? [];
+  const limit = Math.max(1, Math.min(500, opts?.limit ?? 30));
+  // Filter before limiting, retaining Unicode case folding for external notes.
+  const scopeOrder = opts?.commitOnly && opts.project ? "project IS NULL, " : "";
+  const rows = db.prepare(`SELECT * FROM facts ${where} ORDER BY ${scopeOrder}updated_at DESC, rowid DESC`);
+  const result: FactRecord[] = [];
+  for (const row of rows.iterate(...params)) {
+    const f = mapFact(row as unknown as RawFactRow);
+    if (terms.length) {
+      const hay = `${f.entity} ${f.fact} ${f.stage} ${f.commitSha ?? ""}`.toLowerCase();
+      if (!terms.some((t) => hay.includes(t))) continue;
     }
+    result.push(f);
+    if (result.length >= limit) break;
   }
-  return mapped;
+  return result;
 }
 
 export function upsertAtomicFact(
@@ -222,81 +220,50 @@ export function upsertAtomicFact(
     opts.stage !== undefined ? normalizeDeliveryStage(opts.stage) : inferDeliveryStage(factText);
   const nowIso = new Date().toISOString();
 
-  // Deduplicate exact active fact for same entity + project
-  const existing = vdb.db
-    .prepare(
+  if (!factText) throw new Error("A fact must not be empty.");
+  const result = vdb.withTransaction(() => {
+    // Resolve duplicates and expire the previous version under one write lock.
+    const existing = vdb.db.prepare(
       `SELECT * FROM facts
        WHERE LOWER(entity) = LOWER(?) AND LOWER(fact) = LOWER(?)
          AND COALESCE(LOWER(project), '') = COALESCE(?, '') AND valid_until IS NULL
        LIMIT 1`,
-    )
-    .get(entity, factText, project) as RawFactRow | undefined;
-
-  if (existing) {
-    const needsShaUpdate = Boolean(commitSha && existing.commit_sha !== commitSha);
-    const needsStageUpdate =
-      (opts.stage !== undefined && normalizeDeliveryStage(existing.stage) !== stage) ||
-      (normalizeDeliveryStage(existing.stage) === "general" && stage !== "general");
-    if (needsShaUpdate || needsStageUpdate) {
-      vdb.withTransaction(() => {
-        vdb.db
-          .prepare(
-            `UPDATE facts
-             SET commit_sha = COALESCE(?, commit_sha),
-                 stage = ?,
-                 updated_at = ?
-             WHERE id = ?`,
-          )
-          .run(commitSha, needsStageUpdate ? stage : normalizeDeliveryStage(existing.stage), nowIso, existing.id);
-      });
-      syncFactsMarkdown(vdb.db, vaultRoot);
-      const updated = vdb.db
-        .prepare("SELECT * FROM facts WHERE id = ?")
-        .get(existing.id) as unknown as RawFactRow;
-      return { record: mapFact(updated), created: false };
-    }
-    return { record: mapFact(existing), created: false };
-  }
-
-  const id = `fct-${slugify(entity, 16)}-${crypto.randomBytes(3).toString("hex")}`;
-
-  vdb.withTransaction(() => {
-    if (opts.supersedesId) {
-      vdb.db
-        .prepare(
-          `UPDATE facts SET valid_until = ?, superseded_by = ?, updated_at = ?
-           WHERE id = ? AND valid_until IS NULL`,
-        )
-        .run(nowIso, id, nowIso, opts.supersedesId);
+    ).get(entity, factText, project) as RawFactRow | undefined;
+    const id = existing?.id ?? `fct-${slugify(entity, 16)}-${crypto.randomBytes(3).toString("hex")}`;
+    let changed = false;
+    if (opts.supersedesId && opts.supersedesId !== id) {
+      const expired = vdb.db.prepare(
+        `UPDATE facts SET valid_until = ?, superseded_by = ?, updated_at = ?
+         WHERE id = ? AND valid_until IS NULL`,
+      ).run(nowIso, id, nowIso, opts.supersedesId);
+      if (!expired.changes) throw new Error(`No active fact "${opts.supersedesId}" to supersede.`);
+      changed = true;
     }
 
-    vdb.db
-      .prepare(
+    if (existing) {
+      const oldStage = normalizeDeliveryStage(existing.stage);
+      const nextStage = opts.stage !== undefined || oldStage === "general" ? stage : oldStage;
+      if ((commitSha && existing.commit_sha !== commitSha) || nextStage !== oldStage) {
+        vdb.db.prepare(
+          "UPDATE facts SET commit_sha = COALESCE(?, commit_sha), stage = ?, updated_at = ? WHERE id = ?",
+        ).run(commitSha, nextStage, nowIso, id);
+        changed = true;
+      }
+    } else {
+      vdb.db.prepare(
         `INSERT INTO facts (
           id, project, entity, fact, source_note, commit_sha, stage,
           valid_from, valid_until, superseded_by, confidence, updated_at
         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?)`,
-      )
-      .run(
-        id,
-        project,
-        entity,
-        factText,
-        opts.sourceNote ?? null,
-        commitSha,
-        stage,
-        nowIso,
-        opts.confidence ?? 1.0,
-        nowIso,
-      );
+      ).run(id, project, entity, factText, opts.sourceNote ?? null, commitSha, stage,
+        nowIso, opts.confidence ?? 1.0, nowIso);
+      changed = true;
+    }
+    if (changed) syncFactsMarkdown(vdb.db, vaultRoot);
+    const row = vdb.db.prepare("SELECT * FROM facts WHERE id = ?").get(id) as unknown as RawFactRow;
+    return { record: mapFact(row), created: !existing };
   });
-
-  syncFactsMarkdown(vdb.db, vaultRoot);
-
-  const inserted = vdb.db
-    .prepare("SELECT * FROM facts WHERE id = ?")
-    .get(id) as unknown as RawFactRow;
-  return { record: mapFact(inserted), created: true };
+  return result;
 }
 
 export function invalidateAtomicFact(
@@ -313,9 +280,9 @@ export function invalidateAtomicFact(
          WHERE id = ? AND valid_until IS NULL`,
       )
       .run(nowIso, supersededBy ?? null, nowIso, factId);
+    if (res.changes) syncFactsMarkdown(vdb.db, vaultRoot);
     return Number(res.changes ?? 0);
   });
-  if (changes > 0) syncFactsMarkdown(vdb.db, vaultRoot);
   return changes > 0;
 }
 

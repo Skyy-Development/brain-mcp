@@ -14,12 +14,8 @@ export function walkVaultMarkdownFiles(vaultRoot: string): string[] {
   const stack: string[] = [path.resolve(vaultRoot)];
   while (stack.length > 0) {
     const dir = stack.pop()!;
-    let entries: fs.Dirent[];
-    try {
-      entries = fs.readdirSync(dir, { withFileTypes: true });
-    } catch {
-      continue;
-    }
+    // An incomplete scan must never be treated as a mass deletion.
+    const entries = fs.readdirSync(dir, { withFileTypes: true });
 
     for (const entry of entries) {
       if (entry.isDirectory()) {
@@ -201,17 +197,15 @@ export function indexSingleFile(
     return null;
   }
 
-  const raw = fs.readFileSync(absFilePath, "utf8");
-  const stat = fs.statSync(absFilePath);
-  const relPath = toPosixRelPath(vaultRoot, absFilePath);
-  const parsed = parseMarkdownNote(relPath, raw, stat.mtime.toISOString());
-
-  vdb.withTransaction(() => {
+  return vdb.withTransaction(() => {
+    const raw = fs.readFileSync(absFilePath, "utf8");
+    const stat = fs.statSync(absFilePath);
+    const relPath = toPosixRelPath(vaultRoot, absFilePath);
+    const parsed = parseMarkdownNote(relPath, raw, stat.mtime.toISOString());
     upsertParsedNoteInTx(vdb, parsed);
     resolveAllLinksInTx(vdb);
+    return parsed;
   });
-
-  return parsed;
 }
 
 export function removeFileFromIndex(
@@ -247,73 +241,57 @@ export function reindexVault(
   fullRebuild = false,
 ): ReindexStats {
   const start = performance.now();
-  const files = walkVaultMarkdownFiles(vaultRoot);
-
-  const existingHashes = new Map<string, string>();
-  if (!fullRebuild) {
-    const rows = vdb.db
-      .prepare("SELECT path, content_hash FROM notes")
-      .all() as Array<{ path: string; content_hash: string }>;
-    for (const r of rows) {
-      existingHashes.set(r.path, r.content_hash);
-    }
-  }
-
-  const seenPaths = new Set<string>();
-  const toUpsert: ParsedNote[] = [];
-  let skipped = 0;
-
-  for (const absPath of files) {
-    const relPath = toPosixRelPath(vaultRoot, absPath);
-    seenPaths.add(relPath);
-    let raw: string;
-    let mtimeIso: string;
-    try {
-      raw = fs.readFileSync(absPath, "utf8");
-      mtimeIso = fs.statSync(absPath).mtime.toISOString();
-    } catch {
-      continue;
-    }
-
-    const parsed = parseMarkdownNote(relPath, raw, mtimeIso);
-    if (!fullRebuild && existingHashes.get(relPath) === parsed.contentHash) {
-      skipped++;
-      continue;
-    }
-    toUpsert.push(parsed);
-  }
-
-  let removed = 0;
-  let resolvedLinks = 0;
-
-  vdb.withTransaction(() => {
-    if (fullRebuild) {
-      vdb.db.exec("DELETE FROM notes_fts; DELETE FROM links; DELETE FROM note_tags; DELETE FROM sections; DELETE FROM notes;");
-    } else {
-      const dbPaths = vdb.db
-        .prepare("SELECT id, path FROM notes")
-        .all() as Array<{ id: string; path: string }>;
-      for (const row of dbPaths) {
-        if (!seenPaths.has(row.path)) {
-          vdb.db.prepare("DELETE FROM notes_fts WHERE note_id = ?").run(row.id);
-          vdb.db.prepare("DELETE FROM notes WHERE id = ?").run(row.id);
-          removed++;
-        }
+  // Serialize the scan with other writers so a concurrent commit cannot be
+  // overwritten by an older snapshot, or deleted as a supposedly absent file.
+  return vdb.withTransaction(() => {
+    const files = walkVaultMarkdownFiles(vaultRoot);
+    const rows = vdb.db.prepare("SELECT id, path, content_hash FROM notes").all() as Array<{
+      id: string;
+      path: string;
+      content_hash: string;
+    }>;
+    const existing = new Map(rows.map((r) => [r.path, r]));
+    const paths = new Map<string, string>();
+    const toUpsert: ParsedNote[] = [];
+    for (const absPath of files) {
+      const rel = toPosixRelPath(vaultRoot, absPath);
+      const raw = fs.readFileSync(absPath, "utf8");
+      const parsed = parseMarkdownNote(rel, raw, fs.statSync(absPath).mtime.toISOString());
+      const id = parsed.frontmatter.id;
+      paths.set(id, rel);
+      const prev = existing.get(rel);
+      if (fullRebuild || prev?.id !== id || prev.content_hash !== parsed.contentHash) {
+        toUpsert.push(parsed);
       }
     }
 
-    for (const parsed of toUpsert) {
-      upsertParsedNoteInTx(vdb, parsed);
+    // Only the derived index is disposable. DELETE on a surviving note would
+    // cascade to its revision history, pins, embeddings and memory state.
+    if (fullRebuild) vdb.db.exec("DELETE FROM notes_fts");
+    const removeFts = vdb.db.prepare("DELETE FROM notes_fts WHERE note_id = ?");
+    const removeNote = vdb.db.prepare("DELETE FROM notes WHERE id = ?");
+    const stageMove = vdb.db.prepare("UPDATE notes SET path = '/' || path WHERE id = ?");
+    let removed = 0;
+    for (const row of rows) {
+      const nextPath = paths.get(row.id);
+      if (!nextPath) {
+        if (!fullRebuild) removeFts.run(row.id);
+        removeNote.run(row.id);
+        removed++;
+      } else if (nextPath !== row.path) {
+        // Vacate unique paths before swaps. Real vault paths are all relative.
+        stageMove.run(row.id);
+      }
     }
-    resolvedLinks = resolveAllLinksInTx(vdb);
-  });
+    for (const parsed of toUpsert) upsertParsedNoteInTx(vdb, parsed);
 
-  return {
-    scanned: files.length,
-    indexed: toUpsert.length,
-    skipped,
-    removed,
-    resolvedLinks,
-    durationMs: Math.round((performance.now() - start) * 100) / 100,
-  };
+    return {
+      scanned: files.length,
+      indexed: toUpsert.length,
+      skipped: files.length - toUpsert.length,
+      removed,
+      resolvedLinks: resolveAllLinksInTx(vdb),
+      durationMs: Math.round((performance.now() - start) * 100) / 100,
+    };
+  });
 }

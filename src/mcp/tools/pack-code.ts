@@ -8,9 +8,25 @@ import {
   indexRepository,
   ingestRemoteFiles,
   searchCodeSymbols,
+  type CodeCommitRecord,
+  type CodeSymbolRecord,
 } from "../../store/code-memory.js";
 import { parseGitHubRepo } from "../../store/github.js";
-import type { ToolPackContext } from "./shared.js";
+import type { ToolPackContext, ToolTextResult } from "./shared.js";
+
+function commitRef(c: CodeCommitRecord) {
+  return {
+    repoRoot: c.repoRoot, sha: c.sha, committedAt: c.committedAt,
+    subject: c.subject.slice(0, 200), fileCount: c.files.length, files: c.files.slice(0, 5),
+  };
+}
+
+function symbolRef(s: CodeSymbolRecord) {
+  return {
+    id: s.id, name: s.name, kind: s.kind, repoRoot: s.repoRoot,
+    relPath: s.relPath, startLine: s.startLine, endLine: s.endLine,
+  };
+}
 
 function formatFileList(files: string[], maxShown = 5): string {
   if (files.length === 0) return "(none)";
@@ -106,6 +122,11 @@ export function registerCodeToolPack(ctx: ToolPackContext): void {
           return Number(info.changes);
         });
 
+      const reply = (text: string, data: object, truncated = false): ToolTextResult => ({
+        content: [{ type: "text", text }],
+        structuredContent: { action: args.action, data, truncated },
+      });
+
       return runLogged("vault_code", detail, async () => {
         if (args.action === "index_repo") {
           const targetRoot = args.repo_root?.trim() || process.cwd();
@@ -125,7 +146,7 @@ export function registerCodeToolPack(ctx: ToolPackContext): void {
               `GITHUB_INDEXED ${res.repoRoot}@${res.branch} (${res.headSha.slice(0, 7)} verified, mode:${res.syncMode}, ${res.isPrivate ? "private" : "public"}, ${res.apiCalls} api, ${res.durationMs}ms)` +
               ` | files:${res.filesScanned} (upd:${res.filesUpdated}, rm:${res.filesRemoved}, skip:${res.filesSkipped})` +
               ` | symbols:${res.symbolsIndexed} | deps:${res.depsIndexed} | commits:${res.commitsIndexed}${fbTail}${clearedTail}`;
-            return { content: [{ type: "text", text }] };
+            return reply(text, { ...res, refreshCleared: cleared });
           }
 
           const res = indexRepository(engine.vdb, targetRoot, {
@@ -139,7 +160,7 @@ export function registerCodeToolPack(ctx: ToolPackContext): void {
             ` | files:${res.filesScanned} (upd:${res.filesUpdated}, rm:${res.filesRemoved})` +
             ` | symbols:${res.symbolsIndexed} | deps:${res.depsIndexed}` +
             ` | commits:${res.commitsIndexed} | git:${res.gitAvailable ? "ok" : "unavailable"}${clearedTail}`;
-          return { content: [{ type: "text", text }] };
+          return reply(text, { ...res, refreshCleared: cleared });
         }
 
         if (args.action === "ingest_files") {
@@ -180,7 +201,7 @@ export function registerCodeToolPack(ctx: ToolPackContext): void {
             `CODE_INGESTED ${res.repoRoot}@${res.commitSha.slice(0, 7)} (mode:${modeTag}, ${res.durationMs}ms)` +
             ` | files:${res.filesScanned} (upd:${res.filesUpdated}, rm:${res.filesRemoved}, skip:${res.filesSkipped})` +
             ` | symbols:${res.symbolsIndexed} | deps:${res.depsIndexed} | commits:${res.commitsIndexed}${clearedTail}`;
-          return { content: [{ type: "text", text }] };
+          return reply(text, { ...res, mode: modeTag, refreshCleared: cleared });
         }
 
         if (args.action === "search_symbols") {
@@ -188,21 +209,17 @@ export function registerCodeToolPack(ctx: ToolPackContext): void {
           if (!q) {
             throw new Error(`vault_code(action="search_symbols") requires query or symbol.`);
           }
-          const hits = searchCodeSymbols(engine.vdb.db, {
+          const limit = args.limit ?? 15;
+          const matches = searchCodeSymbols(engine.vdb.db, {
             query: q,
             repoRoot: args.repo_root,
             kind: args.kind,
-            limit: args.limit ?? 15,
+            limit: limit + 1,
           });
+          const hits = matches.slice(0, limit);
+          const data = { count: hits.length, items: hits.map(symbolRef) };
           if (hits.length === 0) {
-            return {
-              content: [
-                {
-                  type: "text",
-                  text: `SYMBOLS q="${q}" (0) — no matches. Run vault_code(action="index_repo") if not indexed.`,
-                },
-              ],
-            };
+            return reply(`SYMBOLS q="${q}" (0) — no matches. Run vault_code(action="index_repo") if not indexed.`, data);
           }
           const lines = [
             `SYMBOLS q="${q}" (${hits.length})${args.kind ? ` kind:${args.kind}` : ""}`,
@@ -211,16 +228,19 @@ export function registerCodeToolPack(ctx: ToolPackContext): void {
                 `${idx + 1}. ${s.kind} ${s.name} — ${s.relPath}:${s.startLine}-${s.endLine}\n   ${s.signature}`,
             ),
           ];
-          return { content: [{ type: "text", text: lines.join("\n") }] };
+          return reply(lines.join("\n"), data, matches.length > limit);
         }
 
         if (args.action === "find_commits") {
-          const commits = findCodeCommits(engine.vdb.db, {
+          const limit = args.limit ?? 15;
+          const matches = findCodeCommits(engine.vdb.db, {
             query: args.query,
             file: args.file,
             repoRoot: args.repo_root,
-            limit: args.limit ?? 15,
+            limit: limit + 1,
           });
+          const commits = matches.slice(0, limit);
+          const data = { count: commits.length, items: commits.map(commitRef) };
           const filterTag = [
             args.query ? `q="${args.query}"` : "",
             args.file ? `file="${args.file}"` : "",
@@ -228,14 +248,7 @@ export function registerCodeToolPack(ctx: ToolPackContext): void {
             .filter(Boolean)
             .join(" ");
           if (commits.length === 0) {
-            return {
-              content: [
-                {
-                  type: "text",
-                  text: `COMMITS (${commits.length})${filterTag ? ` ${filterTag}` : ""} — no matches.`,
-                },
-              ],
-            };
+            return reply(`COMMITS (0)${filterTag ? ` ${filterTag}` : ""} — no matches.`, data);
           }
           const lines = [
             `COMMITS (${commits.length})${filterTag ? ` ${filterTag}` : ""}`,
@@ -244,7 +257,7 @@ export function registerCodeToolPack(ctx: ToolPackContext): void {
                 `${idx + 1}. ${c.shortSha} ${c.committedAt.slice(0, 10)} (${c.author}) ${c.subject}\n   files: ${formatFileList(c.files)}`,
             ),
           ];
-          return { content: [{ type: "text", text: lines.join("\n") }] };
+          return reply(lines.join("\n"), data, matches.length > limit || commits.some((c) => c.files.length > 5));
         }
 
         if (args.action === "deps") {
@@ -271,7 +284,12 @@ export function registerCodeToolPack(ctx: ToolPackContext): void {
               lines.push(`- ${src}`);
             }
           }
-          return { content: [{ type: "text", text: lines.join("\n") }] };
+          const cap = 100;
+          return reply(lines.join("\n"), {
+            file: res.file, repoRoot: res.repoRoot,
+            importCount: res.imports.length, importedByCount: res.importedBy.length,
+            imports: res.imports.slice(0, cap), importedBy: res.importedBy.slice(0, cap),
+          }, res.imports.length > cap || res.importedBy.length > cap);
         }
 
         if (args.action === "blame_fix") {
@@ -307,7 +325,12 @@ export function registerCodeToolPack(ctx: ToolPackContext): void {
               lines.push(`- [${n.id}] ${n.title} (${n.type}) — ${n.tldr}`);
             }
           }
-          return { content: [{ type: "text", text: lines.join("\n") }] };
+          return reply(lines.join("\n"), {
+            repoRoot: res.repoRoot,
+            commits: res.commits.map(commitRef),
+            symbols: res.symbols.map(symbolRef),
+            notes: res.notes.map(({ id, type, path, updatedAt }) => ({ id, type, path, updatedAt })),
+          }, res.commits.some((c) => c.files.length > 4));
         }
 
         // action === "stats"
@@ -319,7 +342,7 @@ export function registerCodeToolPack(ctx: ToolPackContext): void {
               `- ${r.repoRoot} | files:${r.fileCount} | symbols:${r.symbolCount} | deps:${r.depCount} | commits:${r.commitCount} | indexed:${r.lastIndexedAt ?? "never"} | latest_commit:${r.latestCommitAt ?? "none"}`,
           ),
         ];
-        return { content: [{ type: "text", text: lines.join("\n") }] };
+        return reply(lines.join("\n"), { ...st, repoCount: st.repos.length, repos: st.repos.slice(0, 100) }, st.repos.length > 100);
       });
     },
   );
