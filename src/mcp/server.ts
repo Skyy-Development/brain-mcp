@@ -2,8 +2,8 @@ import { VaultMcpServer } from "./discovery.js";
 import { McpServer, ResourceTemplate } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import { applySecretPolicy } from "../core/security.js";
-import { estimateTokens } from "../core/tokens.js";
-import { errorInfo, noteSource, readNotes } from "./results.js";
+import { estimateTokens, truncateToTokenBudget } from "../core/tokens.js";
+import { errorInfo, noteSource, readNotes, type StopReason } from "./results.js";
 import { DELIVERY_STAGES, NOTE_STATUSES, NOTE_TYPES } from "../core/types.js";
 import { checkRepoHeadChanged } from "../store/code-memory.js";
 import type { CrawlTrace } from "../store/crawler.js";
@@ -82,6 +82,124 @@ function toToolError(err: unknown) {
     isError: true,
     content: [{ type: "text" as const, text: `ERROR: ${msg}` }],
   };
+}
+
+function isJsonFormat(format?: "text" | "json"): boolean {
+  const effective = format ?? (process.env.VAULT_DEFAULT_FORMAT?.trim().toLowerCase() === "json" ? "json" : "text");
+  return effective === "json";
+}
+
+function fitJsonToBudget(payload: Record<string, unknown>, budget: number): string {
+  const syncBudget = (tok: number) => {
+    payload.tokensServed = tok;
+    const b = payload.budget as { requestedTokens?: number; servedTokens?: number; remainingTokens?: number } | undefined;
+    if (b && typeof b.requestedTokens === "number") {
+      b.servedTokens = tok;
+      b.remainingTokens = Math.max(0, b.requestedTokens - tok);
+    }
+  };
+
+  let raw = JSON.stringify(payload);
+  let tok = estimateTokens(raw);
+  if (tok <= budget) {
+    syncBudget(tok);
+    raw = JSON.stringify(payload);
+    if (estimateTokens(raw) <= budget) return raw;
+  }
+
+  // Reserve budget-width digits upfront so final syncBudget never pushes over budget
+  syncBudget(budget);
+  tok = estimateTokens(JSON.stringify(payload));
+
+  if (typeof payload.text === "string" && payload.text.length > 0 && tok > budget) {
+    const fullText = payload.text;
+    let lo = 0;
+    let hi = estimateTokens(fullText);
+    while (lo < hi) {
+      const mid = Math.ceil((lo + hi) / 2);
+      payload.text = truncateToTokenBudget(fullText, mid).text;
+      payload.truncated = true;
+      if (payload.stopReason === "complete") payload.stopReason = "token_budget_truncated";
+      if (estimateTokens(JSON.stringify(payload)) <= budget) lo = mid;
+      else hi = mid - 1;
+    }
+    const boundedText = lo > 0 ? truncateToTokenBudget(fullText, lo).text : "";
+    payload.text = boundedText;
+    payload.truncated = true;
+    if (payload.stopReason === "complete") payload.stopReason = "token_budget_truncated";
+    if (Array.isArray(payload.includedIds) && Array.isArray(payload.omittedIds)) {
+      const kept: string[] = [];
+      const omitted = [...(payload.omittedIds as string[])];
+      for (const id of payload.includedIds as string[]) {
+        if (boundedText.includes(`[${id}]`)) kept.push(id);
+        else if (!omitted.includes(id)) omitted.push(id);
+      }
+      payload.includedIds = kept;
+      payload.omittedIds = omitted;
+      if (omitted.length > 0) payload.stopReason = "token_budget_exhausted";
+    }
+    tok = estimateTokens(JSON.stringify(payload));
+  }
+
+  if (Array.isArray(payload.items) && tok > budget) {
+    const items = payload.items as Array<Record<string, unknown>>;
+    const omittedIds = Array.isArray(payload.omittedIds) ? [...(payload.omittedIds as string[])] : [];
+    const activeItems = items.filter((it) => it.status !== "omitted");
+    if (activeItems.length !== items.length) {
+      payload.items = activeItems;
+      tok = estimateTokens(JSON.stringify(payload));
+    }
+    for (let i = activeItems.length - 1; i >= 0 && tok > budget; i--) {
+      const item = activeItems[i]!;
+      const content = typeof item.content === "string" ? item.content : "";
+      if (content) {
+        const curTok = estimateTokens(content);
+        const target = curTok - (tok - budget) - 4;
+        if (target >= 24 || activeItems.length === 1) {
+          let lo = 0;
+          let hi = Math.max(0, Math.min(curTok, target + 8));
+          while (lo < hi) {
+            const mid = Math.ceil((lo + hi) / 2);
+            item.content = truncateToTokenBudget(content, mid).text;
+            if (estimateTokens(JSON.stringify(payload)) <= budget) lo = mid;
+            else hi = mid - 1;
+          }
+          item.content = lo > 0 ? truncateToTokenBudget(content, lo).text : "";
+          item.truncated = true;
+          item.tokensServed = estimateTokens(String(item.content));
+          if (item.stopReason === "complete") item.stopReason = "token_budget_truncated";
+          payload.truncated = true;
+          if (payload.stopReason === "complete") payload.stopReason = "token_budget_truncated";
+          tok = estimateTokens(JSON.stringify(payload));
+          if (tok <= budget) break;
+        }
+      }
+      if (activeItems.length > 1 && tok > budget) {
+        const [removed] = activeItems.splice(i, 1);
+        const reqId = typeof removed?.requestedId === "string" ? removed.requestedId : "";
+        if (reqId && !omittedIds.includes(reqId)) omittedIds.unshift(reqId);
+        payload.omittedIds = omittedIds;
+        payload.status = "partial";
+        payload.stopReason = "token_budget_exhausted";
+        payload.truncated = true;
+        tok = estimateTokens(JSON.stringify(payload));
+      }
+    }
+  }
+
+  if (Array.isArray(payload.hits) && tok > budget) {
+    const hits = payload.hits as Array<Record<string, unknown>>;
+    while (hits.length > 0 && tok > budget) {
+      hits.pop();
+      payload.truncated = true;
+      payload.hasMore = true;
+      payload.stopReason = "token_budget_truncated";
+      tok = estimateTokens(JSON.stringify(payload));
+    }
+  }
+
+  syncBudget(tok);
+  return JSON.stringify(payload);
 }
 
 const REFRESH_PING_COOLDOWN_MS = 30_000;
@@ -200,7 +318,7 @@ export function createVaultMcpServer(
     return blk?.text ?? "";
   }
 
-  function maybeAttachRefreshRequest(action: string, res: ToolTextResult): ToolTextResult {
+  function maybeAttachRefreshRequest(action: string, res: ToolTextResult, project?: string): ToolTextResult {
     if (res.isError || action === "vault_verify") return res;
     const textIdx = res.content.findIndex((c) => c.type === "text");
     const text = textIdx >= 0 ? (res.content[textIdx] as { type: "text"; text: string }).text : "";
@@ -213,7 +331,7 @@ export function createVaultMcpServer(
       return res;
     }
 
-    const pending = collectRefreshRequests(engine.vdb.db, { limit: 3 });
+    const pending = collectRefreshRequests(engine.vdb.db, { project, limit: 3 });
     if (pending.length === 0) return res;
 
     const fingerprint = pending.map((i) => `${i.targetType}:${i.targetId}:${i.priority}`).join("|");
@@ -259,12 +377,43 @@ export function createVaultMcpServer(
     action: string,
     detail: string,
     fn: () => Promise<ToolTextResult> | ToolTextResult,
-    budget?: number,
+    budgetOrOpts?: number | { budget?: number; jsonOnly?: boolean; project?: string },
   ): Promise<ToolTextResult> {
+    const optsObj = typeof budgetOrOpts === "number" ? { budget: budgetOrOpts } : (budgetOrOpts ?? {});
+    const budget = optsObj.budget;
+    const jsonOnly = optsObj.jsonOnly ?? false;
+    const project = optsObj.project;
     const t0 = performance.now();
     try {
       const { _crawl: crawlTrace, ...cleanRes } = await fn();
-      const withRefresh = maybeAttachRefreshRequest(action, cleanRes);
+      if (jsonOnly) {
+        const structuredPayload: Record<string, unknown> = {
+          status: cleanRes.isError ? "error" : "ok",
+          provenance: { tool: action },
+          truncated: false,
+          ...cleanRes.structuredContent,
+        };
+        const jsonText = budget !== undefined
+          ? fitJsonToBudget(structuredPayload, budget)
+          : JSON.stringify(structuredPayload);
+        emit({
+          kind: "tool",
+          action,
+          detail,
+          latencyMs: performance.now() - t0,
+          ok: !cleanRes.isError,
+          result: summarizeFirstLine(jsonText),
+          touchedIds: crawlTrace ? crawlTrace.visitedIds.slice(0, 12) : extractIdsFromText(`${detail}\n${jsonText}`),
+          crawl: crawlTrace,
+        });
+        return {
+          ...cleanRes,
+          content: [{ type: "text", text: jsonText }],
+          structuredContent: structuredPayload,
+        };
+      }
+
+      const withRefresh = maybeAttachRefreshRequest(action, cleanRes, project);
       const res = budget !== undefined && estimateTokens(firstTextBlock(withRefresh)) > budget
         ? cleanRes : withRefresh;
       const fullText = firstTextBlock(res);
@@ -278,23 +427,46 @@ export function createVaultMcpServer(
         touchedIds: crawlTrace ? crawlTrace.visitedIds.slice(0, 12) : extractIdsFromText(`${detail}\n${fullText}`),
         crawl: crawlTrace,
       });
+      const served = budget !== undefined ? estimateTokens(fullText) : undefined;
+      const structuredContent: Record<string, unknown> = {
+        status: res.isError ? "error" : "ok",
+        provenance: { tool: action },
+        truncated: false,
+        ...res.structuredContent,
+        ...(served !== undefined ? { tokensServed: served } : {}),
+      };
+      if (served !== undefined && structuredContent.budget && typeof structuredContent.budget === "object") {
+        const b = structuredContent.budget as { requestedTokens?: number };
+        if (typeof b.requestedTokens === "number") {
+          structuredContent.budget = {
+            requestedTokens: b.requestedTokens,
+            servedTokens: served,
+            remainingTokens: Math.max(0, b.requestedTokens - served),
+          };
+        }
+      }
       return {
         ...res,
-        structuredContent: {
-          status: res.isError ? "error" : "ok",
-          provenance: { tool: action },
-          truncated: false,
-          ...res.structuredContent,
-          ...(budget !== undefined ? { tokensServed: estimateTokens(fullText) } : {}),
-        },
+        structuredContent,
       };
     } catch (err) {
-      const errRes = {
-        ...toToolError(err),
-        structuredContent: {
-          status: "error", provenance: { tool: action }, error: errorInfo(err), truncated: false,
-        },
+      const errStructured: Record<string, unknown> = {
+        status: "error",
+        stopReason: "error" satisfies StopReason,
+        provenance: { tool: action },
+        error: errorInfo(err),
+        truncated: false,
       };
+      const errRes: ToolTextResult = jsonOnly
+        ? {
+            isError: true,
+            content: [{ type: "text", text: JSON.stringify(errStructured) }],
+            structuredContent: errStructured,
+          }
+        : {
+            ...toToolError(err),
+            structuredContent: errStructured,
+          };
       emit({
         kind: "tool",
         action,
@@ -325,6 +497,7 @@ export function createVaultMcpServer(
 
   const readOnly = { readOnlyHint: true, idempotentHint: true, destructiveHint: false, openWorldHint: false };
   const mutating = { readOnlyHint: false, idempotentHint: false, destructiveHint: false, openWorldHint: false };
+  const formatSchema = z.enum(["text", "json"]).optional();
 
   // ── 1. vault_brief ─────────────────────────────────────────────────────────
   server.registerTool(
@@ -337,10 +510,13 @@ export function createVaultMcpServer(
         budget_tokens: z.number().int().min(150).max(4000).optional(),
         exclude_ids: z.array(z.string()).optional(),
         learn: z.boolean().optional(),
+        format: formatSchema,
       },
       annotations: readOnly,
     },
     async (args) => {
+      const jsonOnly = isJsonFormat(args.format);
+      const budget = args.budget_tokens ?? engine.config.defaultBriefTokens;
       const detail = [
         args.project ? `proj=${args.project}` : "proj=*",
         args.topic ? `topic="${args.topic}"` : "",
@@ -359,12 +535,20 @@ export function createVaultMcpServer(
           structuredContent: {
             scope: res.scope,
             status: res.includedIds.length || res.includedFacts.length ? "ok" : "no_match",
+            stopReason: res.stopReason,
             includedIds: res.includedIds,
+            omittedIds: res.omittedIds,
+            budget: {
+              requestedTokens: res.budgetTokens,
+              servedTokens: res.tokensServed,
+              remainingTokens: Math.max(0, res.budgetTokens - res.tokensServed),
+            },
             facts: res.includedFacts.map(({ id, sourceNote, commitSha, stage }) => ({ id, sourceNote, commitSha, stage })),
             truncated: res.truncated,
+            ...(jsonOnly ? { text: res.text } : {}),
           },
         };
-      }, args.budget_tokens ?? engine.config.defaultBriefTokens);
+      }, { budget, jsonOnly, project: args.project });
     },
   );
 
@@ -387,10 +571,13 @@ export function createVaultMcpServer(
         include_archived: z.boolean().optional(),
         exclude_ids: z.array(z.string()).optional(),
         learn: z.boolean().optional(),
+        format: formatSchema,
       },
       annotations: readOnly,
     },
     async (args) => {
+      const jsonOnly = isJsonFormat(args.format);
+      const budget = args.max_tokens ?? engine.config.defaultSearchTokens;
       const qStr = args.queries?.length ? `[${args.queries.join(" | ")}]` : `"${args.query ?? ""}"`;
       const detail = [
         `q=${qStr}`,
@@ -420,15 +607,28 @@ export function createVaultMcpServer(
             matchSource: matchSource ?? (res.retrieval.mode === "tags" ? "tags" : "fts"),
             ...(args.depth !== "index" && res.text.includes(snippet) ? { snippet } : {}),
           }));
+        const stopReason: StopReason = !res.totalMatched
+          ? "no_match"
+          : res.truncated
+            ? "token_budget_truncated"
+            : hits.length < res.totalMatched
+              ? "limit_reached"
+              : "complete";
         return {
           content: [{ type: "text", text: res.text }],
           structuredContent: {
             status: res.totalMatched ? "ok" : "no_match",
+            stopReason,
+            budget: {
+              requestedTokens: budget,
+              servedTokens: res.tokensServed,
+              remainingTokens: Math.max(0, budget - res.tokensServed),
+            },
             hits, totalMatched: res.totalMatched, retrieval: res.retrieval,
             truncated: res.truncated, hasMore: hits.length < res.totalMatched,
           },
         };
-      }, args.max_tokens ?? engine.config.defaultSearchTokens);
+      }, { budget, jsonOnly, project: args.project });
     },
   );
 
@@ -445,17 +645,25 @@ export function createVaultMcpServer(
         line_range: z.array(z.number().int().min(1)).min(2).max(2).optional(),
         max_tokens: z.number().int().min(100).max(8000).optional(),
         if_changed_since_rev: z.number().int().min(1).optional(),
+        known_revs: z.array(z.object({ id: z.string(), rev: z.number().int().min(1) })).max(10).optional(),
         learn: z.boolean().optional(),
+        format: formatSchema,
       },
       annotations: readOnly,
     },
     async (args) => {
+      const jsonOnly = isJsonFormat(args.format);
       const targets = args.ids && args.ids.length > 0 ? args.ids : args.id ? [args.id] : [];
+      const budget = args.max_tokens ?? (targets.length > 1 ? 1400 : engine.config.defaultReadTokens);
+      const knownRevs = args.known_revs?.length
+        ? new Map(args.known_revs.map((entry) => [entry.id, entry.rev]))
+        : undefined;
       const detail = [
         targets.length > 1 ? `ids=[${targets.join(",")}]` : `id=${targets[0] ?? "?"}`,
         `lvl=${args.level ?? (args.sections || args.line_range ? "section" : "summary")}`,
         args.sections?.length ? `sec=[${args.sections.join(",")}]` : "",
         args.if_changed_since_rev ? `since_rev=${args.if_changed_since_rev}` : "",
+        args.known_revs?.length ? `known_revs=${args.known_revs.length}` : "",
       ].filter(Boolean).join(" ");
       return runLogged("vault_read", detail, () => readNotes(engine, targets, {
         level: args.level,
@@ -463,8 +671,9 @@ export function createVaultMcpServer(
         lineRange: args.line_range ? [args.line_range[0]!, args.line_range[1]!] : undefined,
         maxTokens: args.max_tokens,
         ifChangedSinceRev: args.if_changed_since_rev,
+        knownRevs,
         learn: args.learn,
-      }), args.max_tokens ?? (targets.length > 1 ? 1400 : engine.config.defaultReadTokens));
+      }), { budget, jsonOnly });
     },
   );
 
@@ -487,10 +696,12 @@ export function createVaultMcpServer(
         facts: z.array(z.string()).max(12).optional(),
         author: z.string().optional(),
         force: z.boolean().optional(),
+        format: formatSchema,
       },
       annotations: mutating,
     },
     async (args) => {
+      const jsonOnly = isJsonFormat(args.format);
       const detail = [
         `title="${args.title}"`,
         `type=${args.type ?? "note"}`,
@@ -515,7 +726,7 @@ export function createVaultMcpServer(
           force: args.force,
         });
         return { content: [{ type: "text", text: formatWriteReceipt(res) }], structuredContent: { data: res } };
-      });
+      }, { jsonOnly, project: args.project });
     },
   );
 
@@ -551,10 +762,12 @@ export function createVaultMcpServer(
         commit_sha: z.string().optional(),
         stage: z.enum(DELIVERY_STAGES).optional(),
         author: z.string().optional(),
+        format: formatSchema,
       },
       annotations: mutating,
     },
     async (args) => {
+      const jsonOnly = isJsonFormat(args.format);
       const detail = [
         `id=${args.id}`,
         `op=${args.op}`,
@@ -608,7 +821,7 @@ export function createVaultMcpServer(
           author: args.author,
         });
         return { content: [{ type: "text", text: formatWriteReceipt(res, res.op) }], structuredContent: { data: res } };
-      });
+      }, { jsonOnly });
     },
   );
 
@@ -624,10 +837,12 @@ export function createVaultMcpServer(
         direction: z.enum(["both", "in", "out"]).optional(),
         max_nodes: z.number().int().min(1).max(60).optional(),
         allow_cross_project: z.boolean().optional(),
+        format: formatSchema,
       },
       annotations: readOnly,
     },
     async (args) => {
+      const jsonOnly = isJsonFormat(args.format);
       const detail = [
         args.id ? `root=${args.id}` : args.project ? `proj=${args.project}` : "vault=*",
         `hops=${args.hops ?? 1}`,
@@ -648,7 +863,7 @@ export function createVaultMcpServer(
             data: { ...g, nodes: g.nodes.map((n) => ({ ...noteSource(n), title: n.title, type: n.type, status: n.status })) },
           },
         };
-      });
+      }, { jsonOnly, project: args.project });
     },
   );
 
@@ -663,10 +878,12 @@ export function createVaultMcpServer(
         note_id: z.string().optional(),
         older_than_days: z.number().int().min(0).optional(),
         dry_run: z.boolean().optional(),
+        format: formatSchema,
       },
       annotations: mutating,
     },
     async (args) => {
+      const jsonOnly = isJsonFormat(args.format);
       const detail = [
         `action=${args.action}`,
         args.project ? `proj=${args.project}` : "",
@@ -683,7 +900,7 @@ export function createVaultMcpServer(
         });
         const { dbPath, vaultRoot, ...data } = res;
         return { content: [{ type: "text", text: formatMaintainCompact(res) }], structuredContent: { data } };
-      });
+      }, { jsonOnly, project: args.project });
     },
   );
 

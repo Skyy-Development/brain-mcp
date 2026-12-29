@@ -7,13 +7,20 @@ import type { VaultDatabase } from "./db.js";
 import { listFacts } from "./facts.js";
 import { getNoteByIdOrPath, listAllNotes, normalizeProjectSlug } from "./search.js";
 
-export type LifecycleStage = "implemented" | "tested" | "pushed" | "published" | "deployed";
+export type LifecycleStage =
+  | "implemented"
+  | "tested"
+  | "pushed"
+  | "published"
+  | "deployed"
+  | "resolved";
 const LIFECYCLE_STAGES: readonly LifecycleStage[] = [
   "implemented",
   "tested",
   "pushed",
   "published",
   "deployed",
+  "resolved",
 ];
 
 export type VerificationTargetType = "note" | "fact" | "repo";
@@ -84,6 +91,7 @@ export interface RefreshRequestItem {
 }
 
 export interface VerificationSummary {
+  project?: string | null;
   verifiedCount: number;
   staleCount: number;
   driftedCount: number;
@@ -253,9 +261,10 @@ const BUILTIN_SYMBOLS = new Set([
 ]);
 
 const NEGATIVE_POLARITY_RE =
-  /\b(?:disabled|disable|false|never|deprecated|removed|avoid|do\s+not\s+use|don't\s+use|not\s+enabled|not\s+required|replaced)\b/i;
+  /\b(?:disabled|disable|false|never|deprecated|removed|avoid|do\s+not\s+use|don't\s+use|not\s+(?:yet\s+)?enabled|not\s+(?:yet\s+)?required|not\s+supported|unsupported|turned\s+off|off\s+by\s+default|replaced)\b/i;
+const NEGATIVE_POLARITY_STRIP_RE = new RegExp(NEGATIVE_POLARITY_RE.source, "gi");
 const POSITIVE_POLARITY_RE =
-  /(?<!\b(?:not|never|don't)\s)\b(?:uses|enabled|enable|true|always|required)\b/i;
+  /(?<!\b(?:not|never|don't)\s)\b(?:uses|enabled|enable|true|always|required|turned\s+on|on\s+by\s+default)\b/i;
 
 const KEYWORD_NUMERIC_RE =
   /\b((?:[a-z0-9]+[_-])?(?:port|timeout|ttl|limit|max|version|interval|budget))\b(?:\s*(?:=|:|is|at|of|to)\s*|\s+)v?(\d+(?:\.\d+)?)(ms|secs?|s|mins?|m|hrs?|h|kb|mb|gb|%)?\b/gi;
@@ -293,6 +302,7 @@ const STOPWORDS = new Set([
   "now",
   "still",
   "only",
+  "yet",
   "enabled",
   "enable",
   "true",
@@ -306,6 +316,30 @@ const STOPWORDS = new Set([
   "removed",
   "avoid",
   "replaced",
+  "runs",
+  "running",
+  "listens",
+  "listening",
+  "configured",
+  "set",
+  "sets",
+  "value",
+  "values",
+  "remains",
+  "remain",
+  "exists",
+  "exist",
+  "being",
+  "does",
+  "doesn",
+  "isn",
+  "aren",
+  "hasn",
+  "haven",
+  "wasn",
+  "weren",
+  "turned",
+  "off",
 ]);
 
 const TITLE_GENERIC_WORDS = new Set([
@@ -333,26 +367,54 @@ const LIFECYCLE_STOPWORDS = new Set([
   ...STOPWORDS,
   "published",
   "unpublished",
+  "publication",
   "released",
   "unreleased",
+  "release",
   "deployed",
   "undeployed",
+  "deployment",
+  "deploy",
   "unlive",
   "live",
+  "prod",
+  "production",
+  "staging",
+  "rolled",
+  "back",
   "pushed",
   "unpushed",
+  "push",
+  "pushing",
+  "uncommitted",
+  "committed",
+  "commit",
+  "merged",
+  "merge",
   "tested",
   "untested",
+  "testing",
+  "tests",
+  "test",
   "implemented",
   "unimplemented",
+  "implementation",
   "wired",
   "built",
+  "started",
+  "stub",
+  "placeholder",
   "unverified",
   "verified",
   "missing",
   "todo",
   "local",
-  "yet",
+  "locally",
+  "pending",
+  "awaiting",
+  "needs",
+  "need",
+  "ready",
   "green",
   "pass",
   "passed",
@@ -360,36 +422,51 @@ const LIFECYCLE_STOPWORDS = new Set([
   "fail",
   "failed",
   "failing",
+  "broken",
+  "fixed",
+  "unfixed",
+  "resolved",
+  "unresolved",
+  "working",
+  "open",
+  "bug",
+  "bugs",
+  "issue",
+  "issues",
+  "blocker",
+  "blockers",
   "status",
   "state",
   "current",
-  "remains",
   "establish",
-  "does",
-  "doesn",
 ]);
 
 const DEPLOYED_NEG_RE =
-  /\b(?:undeployed|unlive|not\s+(?:yet\s+)?deployed|never\s+deployed|not\s+(?:yet\s+)?live|not\s+running\s+live|live\b[^.!?;,\n]{0,40}\bunverified|live\b[^.!?;,\n]{0,40}\bnot\s+verified|not\s+establish(?:es|ed)?\s+live\s+deployment|no\s+live\s+deployment|without\s+live\s+deployment|deployment\s+(?:is\s+|remains\s+)?(?:unverified|not\s+verified|pending))\b/gi;
+  /\b(?:undeployed|unlive|not\s+(?:yet\s+)?deployed|never\s+deployed|(?:has(?:n't|\s+not)|have(?:n't|\s+not)|was(?:n't|\s+not)|were(?:n't|\s+not))\s+(?:yet\s+)?been\s+deployed|(?:pending|awaiting)\s+deploy(?:ment|ing)?|(?:still\s+)?needs?\s+(?:to\s+be\s+)?deploy(?:ed|ment|ing)?|not\s+(?:yet\s+)?(?:in|on)\s+prod(?:uction)?|staging[\s-]+only|rolled\s+back(?:\s+from\s+prod(?:uction)?)?|not\s+(?:yet\s+)?live|never\s+live|not\s+running\s+live|live\b[^.!?;,\n]{0,40}\b(?:unverified|not\s+verified|pending)|not\s+establish(?:es|ed)?\s+live\s+deployment|(?:no|without)\s+live\s+deployment|deployment\s+(?:is\s+|remains\s+)?(?:unverified|not\s+verified|pending|awaiting|rolled\s+back))\b/gi;
 const DEPLOYED_POS_RE =
   /\b(?:deployed(?:\s+to\s+\S+)?|live\s+in\s+prod(?:uction)?|live\s+deployment\s+verified|running\s+live|(?:is|are|now)\s+live\b|live\s+on\s+prod(?:uction)?)\b/i;
 
 const PUBLISHED_NEG_RE =
-  /\b(?:unpublished|unreleased|not\s+(?:yet\s+)?published|never\s+published|not\s+(?:yet\s+)?released|never\s+released)\b/gi;
+  /\b(?:unpublished|unreleased|not\s+(?:yet\s+)?(?:published|released)|never\s+(?:published|released)|(?:has(?:n't|\s+not)|have(?:n't|\s+not)|was(?:n't|\s+not)|were(?:n't|\s+not))\s+(?:yet\s+)?been\s+(?:published|released)|(?:pending|awaiting)\s+(?:publication|publish(?:ing)?|release)|(?:still\s+)?needs?\s+(?:to\s+be\s+)?(?:publish(?:ed|ing)?|releas(?:ed|ing)?)|ready\s+to\s+(?:publish|release)|(?:publication|release)\s+(?:is\s+|remains\s+)?(?:pending|blocked|unverified))\b/gi;
 const PUBLISHED_POS_RE = /\b(?:published|released)\b/i;
 
 const PUSHED_NEG_RE =
-  /\b(?:unpushed|not\s+(?:yet\s+)?pushed|never\s+pushed|local[\s-]+only|not\s+(?:yet\s+)?merged\b[^.!?;,\n]{0,40}\b(?:to|into)\s+(?:main|master))\b/gi;
+  /\b(?:unpushed|uncommitted|not\s+(?:yet\s+)?(?:pushed|committed)|never\s+(?:pushed|committed)|not\s+(?:yet\s+)?merged(?:\b[^.!?;,\n]{0,40}\b(?:to|into)\s+(?:main|master))?|(?:has(?:n't|\s+not)|have(?:n't|\s+not)|was(?:n't|\s+not)|were(?:n't|\s+not))\s+(?:yet\s+)?been\s+(?:pushed|committed|merged)|(?:pending|awaiting)\s+(?:push(?:ing)?|commit|merge)|(?:still\s+)?needs?\s+(?:to\s+be\s+)?(?:pushed|pushing|committed|merged)|local[\s-]+only|still\s+local(?:ly)?|only\s+local(?:ly)?|push\s+(?:is\s+|remains\s+)?(?:pending|blocked))\b/gi;
 const PUSHED_POS_RE = /\b(?:pushed|merged\b[^.!?;,\n]{0,40}\b(?:to|into)\s+(?:main|master))\b/i;
 
 const TESTED_NEG_RE =
-  /\b(?:untested|not\s+(?:yet\s+)?tested|never\s+tested|tests?\s+fail(?:ed|ing)?|smoke\b[^.!?;,\n]{0,30}\bfail(?:ed|ing)?|unverified|not\s+(?:yet\s+)?verified)\b/gi;
+  /\b(?:untested|not\s+(?:yet\s+)?tested|never\s+tested|(?:has(?:n't|\s+not)|have(?:n't|\s+not)|was(?:n't|\s+not)|were(?:n't|\s+not))\s+(?:yet\s+)?been\s+tested|(?:pending|awaiting)\s+test(?:s|ing)?|(?:still\s+)?needs?\s+(?:to\s+be\s+)?test(?:ed|s|ing)?|tests?\s+(?:are\s+|still\s+)?fail(?:ed|ing)?|smoke\b[^.!?;,\n]{0,30}\bfail(?:ed|ing)?|unverified|not\s+(?:yet\s+)?verified)\b/gi;
 const TESTED_POS_RE =
   /\b(?:tested|all\s+green|smoke\b[^.!?;,\n]{0,30}\bgreen|tests?\s+pass(?:ed|ing)?|verified\s+parity|parity\s+verified)\b/i;
 
 const IMPLEMENTED_NEG_RE =
-  /\b(?:unimplemented|not\s+(?:yet\s+)?implemented|never\s+implemented|not\s+(?:yet\s+)?wired|not\s+(?:yet\s+)?built|missing|todo)\b/gi;
+  /\b(?:unimplemented|not\s+(?:yet\s+)?(?:implemented|wired|built|started)|never\s+(?:implemented|wired|built)|(?:has(?:n't|\s+not)|have(?:n't|\s+not)|was(?:n't|\s+not)|were(?:n't|\s+not))\s+(?:yet\s+)?been\s+(?:implemented|wired|built)|(?:pending|awaiting)\s+implementation|(?:still\s+)?needs?\s+(?:to\s+be\s+)?(?:implemented|implementation|wired|built)|still\s+missing|missing|todo|stub[\s-]+only|placeholder[\s-]+only)\b/gi;
 const IMPLEMENTED_POS_RE = /\b(?:implemented|wired|built)\b/i;
+
+const RESOLVED_NEG_RE =
+  /(?<!\bno\s+longer\s)\b(?:still\s+(?:broken|failing|buggy|unresolved|unfixed|blocked)|(?:is|are|remains?|currently)\s+(?:broken|failing|unresolved|unfixed)|open\s+blocker|blocking\s+(?:bug|issue)|(?:bug|issue|blocker)\s+(?:remains|persists|still\s+exists|is\s+open|unfixed|unresolved)|unresolved|unfixed|not\s+(?:yet\s+)?(?:fixed|resolved)|(?:has(?:n't|\s+not)|have(?:n't|\s+not)|was(?:n't|\s+not)|were(?:n't|\s+not))\s+(?:yet\s+)?been\s+(?:fixed|resolved)|broken\b(?!\s+(?:down|into|out)))\b/gi;
+const RESOLVED_POS_RE =
+  /\b(?:verified\s+fixed|fixed\b(?![\s-]+(?:size|width|height|length|point|rate|interval|cost|price|delay|window|buffer|port|schema|format|order))|resolved\b(?!\s+(?:commit|sha|path|ref|url|repo|key|symbol|link|id|host|ip|dns|address|name|type|value|version|dependenc|import))|(?:is|are|now)\s+working\b(?!\s+on\b)|working\s+(?:again|properly|correctly|fine|as\s+expected)|all\s+green|(?:ci|build|tests?|smoke|suite|status|pipeline)\s+(?:is\s+|are\s+)?green|blocker\s+(?:cleared|resolved|closed|fixed))\b/i;
 
 const STAGE_PATTERNS: Record<LifecycleStage, { neg: RegExp; pos: RegExp; maskDeployedNeg?: boolean }> = {
   implemented: { neg: IMPLEMENTED_NEG_RE, pos: IMPLEMENTED_POS_RE },
@@ -397,35 +474,105 @@ const STAGE_PATTERNS: Record<LifecycleStage, { neg: RegExp; pos: RegExp; maskDep
   pushed: { neg: PUSHED_NEG_RE, pos: PUSHED_POS_RE },
   published: { neg: PUBLISHED_NEG_RE, pos: PUBLISHED_POS_RE },
   deployed: { neg: DEPLOYED_NEG_RE, pos: DEPLOYED_POS_RE },
+  resolved: { neg: RESOLVED_NEG_RE, pos: RESOLVED_POS_RE },
 };
 
+const CLAUSE_SPLIT_RE = /\r?\n|;\s*|(?<=[.!?])\s+|\s+(?:—|–|-)\s+/;
+const HISTORICAL_HEADING_RE =
+  /^(?:superseded\s+notice|superseded|changelog|change\s+log|history|revision\s+history|release\s+history|audit\s+log|archive(?:d)?(?:\s+notes?)?|old\s+status|previous\s+status|historical(?:\s+\w+)?)\b/i;
+
+function splitIntoClauses(text: string): string[] {
+  return text
+    .split(CLAUSE_SPLIT_RE)
+    .map((c) => c.trim())
+    .filter(Boolean);
+}
+
+function sanitizeNoteTextForClaims(rawText: string): string {
+  if (!rawText) return "";
+  const withoutFences = rawText
+    .replace(/```[\s\S]*?```/g, "\n")
+    .replace(/~~~[\s\S]*?~~~/g, "\n");
+  const out: string[] = [];
+  let skipDepth: number | null = null;
+  for (const line of withoutFences.split(/\r?\n/)) {
+    const headingMatch = /^\s*(#{1,6})\s+(.+?)\s*#*$/.exec(line);
+    if (headingMatch) {
+      const depth = headingMatch[1]!.length;
+      const title = headingMatch[2]!.trim();
+      if (skipDepth !== null && depth <= skipDepth) {
+        skipDepth = null;
+      }
+      if (skipDepth === null && HISTORICAL_HEADING_RE.test(title)) {
+        skipDepth = depth;
+        continue;
+      }
+    }
+    if (skipDepth !== null) continue;
+    out.push(line.replace(/~~[^~\r\n]+~~/g, " ").replace(/\*\*/g, ""));
+  }
+  return out.join("\n");
+}
+
+function getNoteClaimText(db: DatabaseSync, note: NoteRecord, vaultRoot?: string): string {
+  let body: string | null = null;
+  if (vaultRoot) {
+    const absPath = path.join(vaultRoot, note.path);
+    try {
+      if (fs.existsSync(absPath)) {
+        const raw = fs.readFileSync(absPath, "utf8");
+        body = raw.replace(/^---[\s\S]*?---\r?\n?/, "");
+      }
+    } catch {
+      // Fall back to FTS body below
+    }
+  }
+  if (body === null) {
+    const fts = db
+      .prepare("SELECT body FROM notes_fts WHERE note_id = ? LIMIT 1")
+      .get(note.id) as { body?: string } | undefined;
+    body = fts?.body ?? null;
+  }
+  const sourceBody = body !== null && body.trim() !== "" ? body : note.summary;
+  return `${note.tldr}\n${sanitizeNoteTextForClaims(sourceBody)}`;
+}
+
 /**
- * Extracts positive/negative lifecycle assertions independently per delivery stage
- * (implemented, tested, pushed, published, deployed) so distinct stages are never conflated.
+ * Extracts positive/negative lifecycle assertions independently per delivery/status stage
+ * (implemented, tested, pushed, published, deployed, resolved) so distinct stages are never conflated.
  */
 export function extractLifecycleClaims(text: string): Map<LifecycleStage, "positive" | "negative"> {
   const claims = new Map<LifecycleStage, "positive" | "negative">();
   if (!text.trim()) return claims;
 
-  // Mask out deployment-unverified phrases before evaluating "tested" so
-  // "live deployment unverified" doesn't leak "unverified" into tested:negative.
-  DEPLOYED_NEG_RE.lastIndex = 0;
-  const withoutDeployedNeg = text.replace(DEPLOYED_NEG_RE, " ");
+  const seen = new Map<LifecycleStage, { pos: boolean; neg: boolean }>();
+  for (const clause of splitIntoClauses(text)) {
+    // Mask out deployment-unverified phrases before evaluating "tested" so
+    // "live deployment unverified" doesn't leak "unverified" into tested:negative.
+    DEPLOYED_NEG_RE.lastIndex = 0;
+    const withoutDeployedNeg = clause.replace(DEPLOYED_NEG_RE, " ");
 
-  for (const stage of LIFECYCLE_STAGES) {
-    const spec = STAGE_PATTERNS[stage];
-    const targetText = spec.maskDeployedNeg ? withoutDeployedNeg : text;
-    spec.neg.lastIndex = 0;
-    const hasNeg = spec.neg.test(targetText);
-    spec.neg.lastIndex = 0;
-    const stripped = targetText.replace(spec.neg, " ");
-    const hasPos = spec.pos.test(stripped);
+    for (const stage of LIFECYCLE_STAGES) {
+      const spec = STAGE_PATTERNS[stage];
+      const targetText = spec.maskDeployedNeg ? withoutDeployedNeg : clause;
+      spec.neg.lastIndex = 0;
+      const hasNeg = spec.neg.test(targetText);
+      spec.neg.lastIndex = 0;
+      const stripped = targetText.replace(spec.neg, " ");
+      const hasPos = spec.pos.test(stripped);
 
-    if (hasPos && !hasNeg) {
-      claims.set(stage, "positive");
-    } else if (hasNeg && !hasPos) {
-      claims.set(stage, "negative");
+      if (hasPos || hasNeg) {
+        const rec = seen.get(stage) ?? { pos: false, neg: false };
+        if (hasPos) rec.pos = true;
+        if (hasNeg) rec.neg = true;
+        seen.set(stage, rec);
+      }
     }
+  }
+
+  for (const [stage, rec] of seen.entries()) {
+    if (rec.pos && !rec.neg) claims.set(stage, "positive");
+    else if (rec.neg && !rec.pos) claims.set(stage, "negative");
   }
 
   return claims;
@@ -453,7 +600,7 @@ function getFactLifecycleClaims(fact: FactRecord): Map<LifecycleStage, "positive
 interface SummaryFactConflictMatch {
   note: NoteRecord;
   fact: FactRecord;
-  stage: LifecycleStage;
+  issueKind: "summary_fact_conflict" | "numeric_conflict" | "polarity_conflict";
   detail: string;
 }
 
@@ -469,9 +616,27 @@ const PROJECT_DELIVERY_ENTITIES = new Set([
   "status",
 ]);
 
+function entityContainsEntity(a: string, b: string): boolean {
+  const na = normalizeProjectSlug(a);
+  const nb = normalizeProjectSlug(b);
+  if (!na || !nb || na === nb) return false;
+  const [shorter, longer] = na.length <= nb.length ? [na, nb] : [nb, na];
+  if (shorter.length < 3) return false;
+  if (
+    longer.startsWith(`${shorter}-`) ||
+    longer.endsWith(`-${shorter}`) ||
+    longer.includes(`-${shorter}-`)
+  ) {
+    return true;
+  }
+  return shorter.length >= 4 && (longer.startsWith(shorter) || longer.endsWith(shorter));
+}
+
 function computeSummaryFactConflicts(
+  db: DatabaseSync,
   notes: NoteRecord[],
   facts: FactRecord[],
+  vaultRoot?: string,
 ): SummaryFactConflictMatch[] {
   const activeFacts = facts
     .filter((f) => f.validUntil === null)
@@ -480,7 +645,12 @@ function computeSummaryFactConflicts(
       normProject: normalizeProjectSlug(f.project),
       normEntity: normalizeProjectSlug(f.entity),
       claims: getFactLifecycleClaims(f),
-      keywords: extractKeywords(`${f.entity} ${f.fact}`, LIFECYCLE_STOPWORDS),
+      nums: extractNumericConfigs(f.fact),
+      polarity: classifyPolarity(f.fact),
+      lifecycleKeywords: extractKeywords(`${f.entity} ${f.fact}`, LIFECYCLE_STOPWORDS),
+      entityKeywords: extractKeywords(f.entity, STOPWORDS),
+      bodyKeywords: extractKeywords(f.fact, STOPWORDS),
+      allKeywords: extractKeywords(`${f.entity} ${f.fact}`, STOPWORDS),
     }))
     .sort((a, b) => {
       const aPin = a.fact.commitSha ? 1 : 0;
@@ -503,57 +673,161 @@ function computeSummaryFactConflicts(
       continue;
     }
 
-    const summaryText = `${note.tldr}\n${note.summary}`;
-    const clauses = summaryText
-      .split(/\r?\n|;\s+|(?<=[.!?])\s+/)
-      .map((c) => c.trim())
-      .filter(Boolean);
-
-    const negStages = new Map<LifecycleStage, string>();
-    for (const clause of clauses) {
-      const clauseClaims = extractLifecycleClaims(clause);
-      for (const [stage, polarity] of clauseClaims.entries()) {
-        if (polarity === "negative" && !negStages.has(stage)) {
-          negStages.set(stage, clause);
-        }
-      }
-    }
-    if (negStages.size === 0) continue;
-
     const noteProj = normalizeProjectSlug(note.project);
-    const noteKeywords = extractKeywords(
-      `${note.title} ${note.tldr} ${note.summary} ${note.tags.join(" ")} ${noteProj ?? ""}`,
+    const noteText = getNoteClaimText(db, note, vaultRoot);
+    const clauses = splitIntoClauses(noteText);
+    if (clauses.length === 0) continue;
+
+    const titleLifeKeywords = extractKeywords(
+      `${note.title} ${note.tags.join(" ")} ${noteProj ?? ""}`,
       LIFECYCLE_STOPWORDS,
     );
+    const titleSubjectKeywords = extractKeywords(note.title, TITLE_GENERIC_WORDS);
 
-    for (const [stage] of negStages.entries()) {
-      for (const fItem of activeFacts) {
-        if (fItem.claims.get(stage) !== "positive") continue;
+    const emittedStage = new Set<string>();
+    const emittedNumeric = new Set<string>();
+    const emittedPolarity = new Set<string>();
 
-        // Require matching normalized project (or both global with tighter keyword match)
-        if (noteProj !== null) {
-          if (fItem.normProject !== noteProj) continue;
-        } else if (fItem.normProject !== null) {
-          continue;
+    for (const clause of clauses) {
+      const clauseClaims = extractLifecycleClaims(clause);
+      const clauseNums = extractNumericConfigs(clause);
+      const clausePolarity = classifyPolarity(clause);
+      if (clauseClaims.size === 0 && clauseNums.size === 0 && clausePolarity === "neutral") {
+        continue;
+      }
+
+      const clauseLifeWords = extractKeywords(clause, LIFECYCLE_STOPWORDS);
+      const clauseSubjectWords = extractKeywords(clause, STOPWORDS);
+      const lifecycleMatchFacts = new Set<string>();
+
+      // A. Lifecycle & resolved-status conflicts (both stale-negative vs positive AND stale-positive vs newer/commit-pinned negative)
+      for (const [stage, notePol] of clauseClaims.entries()) {
+        const stageKey = `${stage}:${notePol}`;
+        if (emittedStage.has(stageKey)) continue;
+
+        const lifeContext = new Set([...clauseLifeWords, ...titleLifeKeywords]);
+        for (const fItem of activeFacts) {
+          const factPol = fItem.claims.get(stage);
+          if (!factPol || factPol === notePol) continue;
+
+          if (noteProj !== null) {
+            if (fItem.normProject !== noteProj) continue;
+          } else if (fItem.normProject !== null) {
+            continue;
+          }
+
+          const factAuthoritative =
+            Boolean(fItem.fact.commitSha) || fItem.fact.updatedAt >= note.updatedAt;
+          if (notePol === "positive" && !factAuthoritative) continue;
+          if (stage === "resolved" && !factAuthoritative) continue;
+
+          const overlap = sharedWords(lifeContext, fItem.lifecycleKeywords);
+          const sameSourceNote = fItem.fact.sourceNote === note.id;
+          const sameProjectEntity =
+            stage !== "resolved" &&
+            noteProj !== null &&
+            (fItem.normEntity === noteProj ||
+              PROJECT_DELIVERY_ENTITIES.has(fItem.normEntity ?? ""));
+          const subjectMatches =
+            noteProj !== null
+              ? overlap.length >= 1 || sameProjectEntity || sameSourceNote
+              : overlap.length >= 2 || sameSourceNote;
+
+          if (!subjectMatches) continue;
+
+          const shaTag = fItem.fact.commitSha ? ` [commit ${fItem.fact.commitSha}]` : "";
+          const detail = `Note asserts ${notePol} "${stage}" stage, contradicted by authoritative fact [${fItem.fact.id}]${shaTag} (${fItem.fact.entity}: "${fItem.fact.fact.slice(0, 100)}")`;
+          matches.push({ note, fact: fItem.fact, issueKind: "summary_fact_conflict", detail });
+          emittedStage.add(stageKey);
+          lifecycleMatchFacts.add(fItem.fact.id);
+          break;
         }
+      }
 
-        const overlap = sharedWords(noteKeywords, fItem.keywords);
-        const sameProjectEntity =
-          noteProj !== null &&
-          (fItem.normEntity === noteProj ||
-            (note.type === "project" && PROJECT_DELIVERY_ENTITIES.has(fItem.normEntity ?? "")));
-        const sameSourceNote = fItem.fact.sourceNote === note.id;
-        const subjectMatches =
-          noteProj !== null
-            ? overlap.length >= 1 || sameProjectEntity || sameSourceNote
-            : overlap.length >= 2 || sameSourceNote;
+      // B. Note-vs-Fact numeric config conflicts
+      for (const [param, noteVal] of clauseNums.entries()) {
+        if (emittedNumeric.has(param)) continue;
 
-        if (!subjectMatches) continue;
+        const isNumericToken = (w: string) =>
+          w === param || /^\d+(?:\.\d+)?(?:ms|secs?|s|mins?|m|hrs?|h|kb|mb|gb)?$/.test(w);
+        const clauseWithoutParam = new Set([...clauseSubjectWords].filter((w) => !isNumericToken(w)));
+        const effectiveSubject =
+          clauseWithoutParam.size > 0
+            ? clauseWithoutParam
+            : new Set([...titleSubjectKeywords].filter((w) => !isNumericToken(w)));
 
-        const shaTag = fItem.fact.commitSha ? ` [commit ${fItem.fact.commitSha}]` : "";
-        const detail = `Summary asserts negative "${stage}" stage, contradicted by authoritative fact [${fItem.fact.id}]${shaTag} (${fItem.fact.entity}: "${fItem.fact.fact.slice(0, 100)}")`;
-        matches.push({ note, fact: fItem.fact, stage, detail });
-        break; // Cite highest-authority matching fact per (note, stage)
+        for (const fItem of activeFacts) {
+          const factVal = fItem.nums.get(param);
+          if (!factVal || factVal.comparable === noteVal.comparable) continue;
+
+          if (noteProj !== null) {
+            if (fItem.normProject !== noteProj) continue;
+          } else if (fItem.normProject !== null) {
+            continue;
+          }
+
+          const factWithoutParam = new Set([...fItem.allKeywords].filter((w) => w !== param));
+          const overlap = sharedWords(effectiveSubject, factWithoutParam);
+          const sameSourceNote = fItem.fact.sourceNote === note.id;
+          const subjectMatches =
+            noteProj !== null
+              ? overlap.length >= 1 || sameSourceNote
+              : overlap.length >= 2 || sameSourceNote;
+
+          if (!subjectMatches) continue;
+
+          const shaTag = fItem.fact.commitSha ? ` [commit ${fItem.fact.commitSha}]` : "";
+          const detail = `Numeric conflict on "${param}" (${noteVal.display} vs ${factVal.display}) with authoritative fact [${fItem.fact.id}]${shaTag} (${fItem.fact.entity}: "${fItem.fact.fact.slice(0, 100)}")`;
+          matches.push({ note, fact: fItem.fact, issueKind: "numeric_conflict", detail });
+          emittedNumeric.add(param);
+          break;
+        }
+      }
+
+      // C. Note-vs-Fact polarity conflicts
+      if (clausePolarity !== "neutral") {
+        const effectiveSubject =
+          clauseSubjectWords.size > 0 ? clauseSubjectWords : titleSubjectKeywords;
+
+        for (const fItem of activeFacts) {
+          if (lifecycleMatchFacts.has(fItem.fact.id)) continue;
+          if (emittedPolarity.has(fItem.fact.id)) continue;
+          if (
+            !(
+              (clausePolarity === "positive" && fItem.polarity === "negative") ||
+              (clausePolarity === "negative" && fItem.polarity === "positive")
+            )
+          ) {
+            continue;
+          }
+
+          if (noteProj !== null) {
+            if (fItem.normProject !== noteProj) continue;
+          } else if (fItem.normProject !== null) {
+            continue;
+          }
+
+          const overlap = sharedWords(effectiveSubject, fItem.allKeywords);
+          const entityOverlap = sharedWords(
+            new Set([...effectiveSubject, ...titleSubjectKeywords]),
+            fItem.entityKeywords,
+          );
+          const sameSourceNote = fItem.fact.sourceNote === note.id;
+          const subjectMatches =
+            noteProj !== null
+              ? overlap.length >= 2 ||
+                (overlap.length === 1 &&
+                  (entityOverlap.length >= 1 || fItem.bodyKeywords.size <= 1 || sameSourceNote))
+              : overlap.length >= 2 || sameSourceNote;
+
+          if (!subjectMatches) continue;
+
+          const topic = overlap.slice(0, 3).join(", ") || fItem.fact.entity;
+          const shaTag = fItem.fact.commitSha ? ` [commit ${fItem.fact.commitSha}]` : "";
+          const detail = `Polarity conflict on "${topic}" with authoritative fact [${fItem.fact.id}]${shaTag} (${fItem.fact.entity}: "${fItem.fact.fact.slice(0, 100)}")`;
+          matches.push({ note, fact: fItem.fact, issueKind: "polarity_conflict", detail });
+          emittedPolarity.add(fItem.fact.id);
+        }
       }
     }
   }
@@ -562,16 +836,17 @@ function computeSummaryFactConflicts(
 }
 
 /**
- * Identifies active note summaries/TLDRs whose negative lifecycle claims conflict
- * with authoritative active facts in the same normalized project.
- * Used by engine.brief() to annotate stale summaries inline.
+ * Identifies active notes (TLDR, summary, and sanitized body) whose lifecycle,
+ * status, numeric config, or polarity claims conflict with authoritative active
+ * facts in the same normalized project. Used by engine.brief() to annotate inline.
  */
 export function findSummaryFactConflictsForNotes(
-  _db: DatabaseSync,
+  db: DatabaseSync,
   notes: NoteRecord[],
   facts: FactRecord[],
+  opts?: { vaultRoot?: string },
 ): Map<string, string[]> {
-  const conflicts = computeSummaryFactConflicts(notes, facts);
+  const conflicts = computeSummaryFactConflicts(db, notes, facts, opts?.vaultRoot);
   const byNote = new Map<string, string[]>();
   for (const c of conflicts) {
     const list = byNote.get(c.note.id) ?? [];
@@ -968,7 +1243,8 @@ function extractNumericConfigs(text: string): Map<string, NormalizedNumeric> {
 
 function classifyPolarity(text: string): "positive" | "negative" | "neutral" {
   const hasNeg = NEGATIVE_POLARITY_RE.test(text);
-  const withoutNegPhrases = text.replace(NEGATIVE_POLARITY_RE, " ");
+  NEGATIVE_POLARITY_STRIP_RE.lastIndex = 0;
+  const withoutNegPhrases = text.replace(NEGATIVE_POLARITY_STRIP_RE, " ");
   const hasPos = POSITIVE_POLARITY_RE.test(withoutNegPhrases);
   if (hasPos && !hasNeg) return "positive";
   if (hasNeg && !hasPos) return "negative";
@@ -994,7 +1270,7 @@ function sharedWords(a: Set<string>, b: Set<string>): string[] {
 
 function computeContradictionFindings(
   db: DatabaseSync,
-  opts: { project?: string; nowIso: string },
+  opts: { vaultRoot?: string; project?: string; nowIso: string },
 ): VerificationFinding[] {
   const findings: VerificationFinding[] = [];
   const seenKey = new Set<string>();
@@ -1006,9 +1282,8 @@ function computeContradictionFindings(
     findings.push(f);
   };
 
-  // 1. Active facts grouped by (normalized project ?? 'global', entity.toLowerCase())
+  // 1. Active facts grouped by normalized project (compares exact-same entity AND related cross-entity names)
   const rawFacts = listFacts(db, {
-    project: normProject ?? undefined,
     includeExpired: false,
     limit: 500,
   });
@@ -1016,28 +1291,39 @@ function computeContradictionFindings(
     ? rawFacts.filter((f) => normalizeProjectSlug(f.project) === normProject)
     : rawFacts;
 
-  const factGroups = new Map<string, FactRecord[]>();
+  const factsByProject = new Map<string, FactRecord[]>();
   for (const f of scopedFacts) {
-    const key = `${normalizeProjectSlug(f.project) ?? "global"}::${f.entity.toLowerCase()}`;
-    const list = factGroups.get(key) ?? [];
+    const key = normalizeProjectSlug(f.project) ?? "global";
+    const list = factsByProject.get(key) ?? [];
     list.push(f);
-    factGroups.set(key, list);
+    factsByProject.set(key, list);
   }
 
-  for (const group of factGroups.values()) {
+  for (const group of factsByProject.values()) {
     if (group.length < 2) continue;
     const parsed = group.map((f) => ({
       fact: f,
+      normEntity: normalizeProjectSlug(f.entity) ?? f.entity.toLowerCase().trim(),
       nums: extractNumericConfigs(f.fact),
       lifecycle: getFactLifecycleClaims(f),
       polarity: classifyPolarity(f.fact),
       keywords: extractKeywords(f.fact, STOPWORDS),
+      lifecycleKeywords: extractKeywords(f.fact, LIFECYCLE_STOPWORDS),
     }));
 
     for (let i = 0; i < parsed.length; i++) {
       const a = parsed[i]!;
       for (let j = i + 1; j < parsed.length; j++) {
         const b = parsed[j]!;
+        const sameEntity =
+          a.fact.entity.toLowerCase() === b.fact.entity.toLowerCase() ||
+          a.normEntity === b.normEntity;
+        const relatedCrossEntity =
+          !sameEntity && entityContainsEntity(a.fact.entity, b.fact.entity);
+        if (!sameEntity && !relatedCrossEntity) continue;
+
+        const keywordOverlap = sharedWords(a.keywords, b.keywords);
+        if (relatedCrossEntity && keywordOverlap.length === 0) continue;
 
         // Numeric config conflict
         for (const [param, valA] of a.nums.entries()) {
@@ -1068,6 +1354,7 @@ function computeContradictionFindings(
 
         // Stage-aware lifecycle conflict (same stage ONLY — never conflates published vs deployed!)
         let hasLifecycleConflict = false;
+        const lifeOverlap = sharedWords(a.lifecycleKeywords, b.lifecycleKeywords);
         for (const stage of LIFECYCLE_STAGES) {
           const polA = a.lifecycle.get(stage);
           const polB = b.lifecycle.get(stage);
@@ -1075,6 +1362,7 @@ function computeContradictionFindings(
             (polA === "positive" && polB === "negative") ||
             (polA === "negative" && polB === "positive")
           ) {
+            if ((stage === "resolved" || relatedCrossEntity) && lifeOverlap.length === 0) continue;
             hasLifecycleConflict = true;
             const shaB = b.fact.commitSha ? ` [${b.fact.commitSha}]` : "";
             const shaA = a.fact.commitSha ? ` [${a.fact.commitSha}]` : "";
@@ -1107,10 +1395,9 @@ function computeContradictionFindings(
           ((a.polarity === "positive" && b.polarity === "negative") ||
             (a.polarity === "negative" && b.polarity === "positive"))
         ) {
-          const overlap = sharedWords(a.keywords, b.keywords);
-          const directEntityState = a.keywords.size === 0 && b.keywords.size === 0;
-          if (overlap.length > 0 || directEntityState) {
-            const topic = overlap.length > 0 ? overlap.slice(0, 3).join(", ") : a.fact.entity;
+          const directEntityState = sameEntity && a.keywords.size === 0 && b.keywords.size === 0;
+          if (keywordOverlap.length > 0 || directEntityState) {
+            const topic = keywordOverlap.length > 0 ? keywordOverlap.slice(0, 3).join(", ") : a.fact.entity;
             pushFinding({
               targetType: "fact",
               targetId: a.fact.id,
@@ -1139,13 +1426,13 @@ function computeContradictionFindings(
 
   // 2. Active notes in same normalized project with overlapping titles + opposite polarity or competing decisions
   const notes = listAllNotes(db, {
-    project: normProject ?? undefined,
     includeArchived: false,
   }).filter(
     (n) =>
       !SYSTEM_NOTE_IDS.has(n.id) &&
       n.status !== "superseded" &&
-      n.status !== "archived",
+      n.status !== "archived" &&
+      (!normProject || normalizeProjectSlug(n.project) === normProject),
   );
 
   const supersedesPairs = new Set<string>();
@@ -1240,15 +1527,15 @@ function computeContradictionFindings(
     }
   }
 
-  // 3. Active note summaries/TLDRs vs authoritative active facts in the same normalized project
-  const summaryFactConflicts = computeSummaryFactConflicts(notes, scopedFacts);
+  // 3. Active notes (TLDR, summary, and sanitized body) vs authoritative active facts in the same normalized project
+  const summaryFactConflicts = computeSummaryFactConflicts(db, notes, scopedFacts, opts.vaultRoot);
   for (const conflict of summaryFactConflicts) {
     pushFinding({
       targetType: "note",
       targetId: conflict.note.id,
       status: "contradicted",
       confidence: 0.3,
-      issueKind: "summary_fact_conflict",
+      issueKind: conflict.issueKind,
       detail: conflict.detail,
       evidencePath: conflict.fact.sourceNote ?? conflict.note.path,
       checkedAt: opts.nowIso,
@@ -1465,10 +1752,11 @@ export function verifyNote(
 
 export function detectContradictions(
   vdb: VaultDatabase,
-  opts?: { project?: string; record?: boolean; autoDowngrade?: boolean },
+  opts?: { vaultRoot?: string; project?: string; record?: boolean; autoDowngrade?: boolean },
 ): ContradictionResult {
   const nowIso = new Date().toISOString();
   const findings = computeContradictionFindings(vdb.db, {
+    vaultRoot: opts?.vaultRoot,
     project: opts?.project,
     nowIso,
   });
@@ -1488,6 +1776,107 @@ export function detectContradictions(
   return { findings, downgraded };
 }
 
+interface ScopedVerificationRow extends RawVerificationRow {
+  note_id: string | null;
+  note_project: string | null;
+  note_archived?: number | null;
+  note_status?: string | null;
+  fact_id: string | null;
+  fact_project: string | null;
+  fact_valid_until?: string | null;
+}
+
+const IGNORED_PATH_SEGMENTS = new Set([
+  "https:",
+  "http:",
+  "ssh:",
+  "git:",
+  "github.com",
+  "gitlab.com",
+  "bitbucket.org",
+  "users",
+  "home",
+  "tmp",
+  "temp",
+  "var",
+  "appdata",
+  "local",
+  "private",
+  "folders",
+  "mnt",
+  "opt",
+  "srv",
+  "workspaces",
+  "repos",
+  "projects",
+  "desktop",
+]);
+
+function normalizeRepoKey(repoId: string): string {
+  return repoId.trim().replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase();
+}
+
+function repoMatchesProjectSlug(repoId: string, normProject: string): boolean {
+  const cleaned = repoId.trim().replace(/\\/g, "/").replace(/\/+$/, "").replace(/\.git$/i, "");
+  if (!cleaned) return false;
+  const segments = cleaned.split("/").filter(Boolean);
+  for (const seg of segments) {
+    const low = seg.toLowerCase();
+    if (/^[a-z]:$/.test(low) || IGNORED_PATH_SEGMENTS.has(low)) continue;
+    const segSlug = normalizeProjectSlug(seg.replace(/\.git$/i, ""));
+    if (!segSlug) continue;
+    if (segSlug === normProject) return true;
+    if (
+      normProject.length >= 3 &&
+      (segSlug.startsWith(`${normProject}-`) ||
+        segSlug.endsWith(`-${normProject}`) ||
+        segSlug.includes(`-${normProject}-`))
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function buildProjectRepoMatcher(db: DatabaseSync, normProject: string): (repoId: string) => boolean {
+  let referencedRepoKeys: Set<string> | null = null;
+  const getReferencedRepos = (): Set<string> => {
+    if (referencedRepoKeys) return referencedRepoKeys;
+    referencedRepoKeys = new Set<string>();
+    const projectNotes = listAllNotes(db, { includeArchived: false }).filter(
+      (n) =>
+        !SYSTEM_NOTE_IDS.has(n.id) &&
+        n.status !== "superseded" &&
+        n.status !== "archived" &&
+        normalizeProjectSlug(n.project) === normProject,
+    );
+    if (projectNotes.length === 0) return referencedRepoKeys;
+
+    const refFiles = new Set<string>();
+    for (const note of projectNotes) {
+      for (const ref of extractCodeFileRefs(getNoteScanText(db, note))) {
+        refFiles.add(ref.relPath);
+      }
+    }
+    if (refFiles.size === 0) return referencedRepoKeys;
+
+    const rows = db
+      .prepare("SELECT DISTINCT repo_root, rel_path FROM code_files")
+      .all() as unknown as Array<{ repo_root: string; rel_path: string }>;
+    for (const r of rows) {
+      if (refFiles.has(normalizeRelPath(r.rel_path))) {
+        referencedRepoKeys.add(normalizeRepoKey(r.repo_root));
+      }
+    }
+    return referencedRepoKeys;
+  };
+
+  return (repoId: string): boolean => {
+    if (repoMatchesProjectSlug(repoId, normProject)) return true;
+    return getReferencedRepos().has(normalizeRepoKey(repoId));
+  };
+}
+
 export function downgradeStaleKnowledge(
   vdb: VaultDatabase,
   opts?: { project?: string; findings?: VerificationFinding[] },
@@ -1504,16 +1893,28 @@ export function downgradeStaleKnowledge(
                   ROW_NUMBER() OVER (PARTITION BY target_type, target_id ORDER BY checked_at DESC, id DESC) AS rn
            FROM verifications
          )
-         SELECT l.id, l.target_type, l.target_id, l.status, l.confidence, l.issue_kind, l.detail, l.evidence_path, l.checked_at
+         SELECT l.id, l.target_type, l.target_id, l.status, l.confidence, l.issue_kind, l.detail, l.evidence_path, l.checked_at,
+                n.id AS note_id, n.project AS note_project,
+                f.id AS fact_id, f.project AS fact_project
          FROM latest l
          LEFT JOIN notes n ON l.target_type = 'note' AND n.id = l.target_id
          LEFT JOIN facts f ON l.target_type = 'fact' AND f.id = l.target_id
          WHERE l.rn = 1
-           AND l.status IN ('drifted', 'contradicted', 'stale', 'disputed')
-           ${normProject ? "AND ((l.target_type = 'note' AND LOWER(n.project) = ?) OR (l.target_type = 'fact' AND LOWER(f.project) = ?))" : ""}`,
+           AND l.status IN ('drifted', 'contradicted', 'stale', 'disputed')`,
       )
-      .all(...(normProject ? [normProject, normProject] : [])) as unknown as RawVerificationRow[];
-    targets = latestRows.map(mapVerificationRow);
+      .all() as unknown as ScopedVerificationRow[];
+    const filtered = normProject
+      ? latestRows.filter(
+          (r) =>
+            (r.target_type === "note" &&
+              r.note_id != null &&
+              normalizeProjectSlug(r.note_project) === normProject) ||
+            (r.target_type === "fact" &&
+              r.fact_id != null &&
+              normalizeProjectSlug(r.fact_project) === normProject),
+        )
+      : latestRows;
+    targets = filtered.map(mapVerificationRow);
   }
 
   if (targets.length === 0) {
@@ -1541,17 +1942,16 @@ export function auditVaultKnowledge(
   const ctx = loadCodeIndexContext(vdb.db, opts?.repoRoot);
 
   const notes = listAllNotes(vdb.db, {
-    project: normProject ?? undefined,
     includeArchived: false,
   }).filter(
     (n) =>
       !SYSTEM_NOTE_IDS.has(n.id) &&
       n.status !== "superseded" &&
-      n.status !== "archived",
+      n.status !== "archived" &&
+      (!normProject || normalizeProjectSlug(n.project) === normProject),
   );
 
   const facts = listFacts(vdb.db, {
-    project: normProject ?? undefined,
     includeExpired: false,
     limit: 500,
   }).filter((f) => !normProject || normalizeProjectSlug(f.project) === normProject);
@@ -1584,6 +1984,7 @@ export function auditVaultKnowledge(
 
   issueFindings.push(
     ...computeContradictionFindings(vdb.db, {
+      vaultRoot: opts?.vaultRoot,
       project: normProject ?? undefined,
       nowIso,
     }),
@@ -1768,6 +2169,8 @@ export function collectRefreshRequests(
     bucket.push(item);
   };
 
+  const isRepoRelevant = project ? buildProjectRepoMatcher(db, project) : null;
+
   // 1. Latest unresolved verifications per (target_type, target_id)
   const verSql = `
     WITH latest AS (
@@ -1775,7 +2178,9 @@ export function collectRefreshRequests(
              ROW_NUMBER() OVER (PARTITION BY target_type, target_id ORDER BY checked_at DESC, id DESC) AS rn
       FROM verifications
     )
-    SELECT l.id, l.target_type, l.target_id, l.status, l.confidence, l.issue_kind, l.detail, l.evidence_path, l.checked_at
+    SELECT l.id, l.target_type, l.target_id, l.status, l.confidence, l.issue_kind, l.detail, l.evidence_path, l.checked_at,
+           n.id AS note_id, n.project AS note_project,
+           f.id AS fact_id, f.project AS fact_project
     FROM latest l
     LEFT JOIN notes n ON l.target_type = 'note' AND n.id = l.target_id
     LEFT JOIN facts f ON l.target_type = 'fact' AND f.id = l.target_id
@@ -1783,13 +2188,27 @@ export function collectRefreshRequests(
       AND l.status IN ('refresh_requested', 'contradicted', 'drifted', 'disputed', 'stale')
       AND (l.target_type != 'note' OR n.id IS NULL OR (n.is_archived = 0 AND n.status != 'superseded'))
       AND (l.target_type != 'fact' OR f.id IS NULL OR f.valid_until IS NULL)
-      ${project ? "AND (l.target_type = 'repo' OR (l.target_type = 'note' AND LOWER(n.project) = ?) OR (l.target_type = 'fact' AND LOWER(f.project) = ?))" : ""}
     ORDER BY l.checked_at DESC, l.id DESC
-    LIMIT ?`;
+    ${project ? "" : "LIMIT ?"}`;
 
-  const verRows = db
-    .prepare(verSql)
-    .all(...(project ? [project, project, limit * 4] : [limit * 4])) as unknown as RawVerificationRow[];
+  const rawVerRows = (
+    project ? db.prepare(verSql).all() : db.prepare(verSql).all(limit * 4)
+  ) as unknown as ScopedVerificationRow[];
+
+  const verRows = project
+    ? rawVerRows.filter((r) => {
+        if (r.target_type === "note") {
+          return r.note_id != null && normalizeProjectSlug(r.note_project) === project;
+        }
+        if (r.target_type === "fact") {
+          return r.fact_id != null && normalizeProjectSlug(r.fact_project) === project;
+        }
+        if (r.target_type === "repo") {
+          return isRepoRelevant!(r.target_id);
+        }
+        return false;
+      })
+    : rawVerRows;
 
   for (const r of verRows) {
     const isHigh =
@@ -1808,21 +2227,37 @@ export function collectRefreshRequests(
   }
 
   // 2. Open handoffs waiting for pickup
-  const handoffRows = db
-    .prepare(
-      `SELECT id, from_agent, to_agent, summary, created_at
-       FROM handoffs
-       WHERE status = 'open' ${project ? "AND LOWER(project) = ?" : ""}
-       ORDER BY created_at DESC
-       LIMIT ?`,
-    )
-    .all(...(project ? [project, limit] : [limit])) as unknown as Array<{
+  const rawHandoffs = (
+    project
+      ? db
+          .prepare(
+            `SELECT id, project, from_agent, to_agent, summary, created_at
+             FROM handoffs
+             WHERE status = 'open'
+             ORDER BY created_at DESC`,
+          )
+          .all()
+      : db
+          .prepare(
+            `SELECT id, project, from_agent, to_agent, summary, created_at
+             FROM handoffs
+             WHERE status = 'open'
+             ORDER BY created_at DESC
+             LIMIT ?`,
+          )
+          .all(limit)
+  ) as unknown as Array<{
     id: string;
+    project: string | null;
     from_agent: string;
     to_agent: string;
     summary: string;
     created_at: string;
   }>;
+
+  const handoffRows = project
+    ? rawHandoffs.filter((h) => normalizeProjectSlug(h.project) === project).slice(0, limit)
+    : rawHandoffs;
 
   for (const h of handoffRows) {
     pushUnique(medium, {
@@ -1837,20 +2272,36 @@ export function collectRefreshRequests(
 
   // 3. Indexed code_files repos older than codeStaleHours
   const codeCutoffIso = new Date(nowMs - codeStaleHours * 3_600_000).toISOString();
-  const repoRows = db
-    .prepare(
-      `SELECT repo_root, MAX(indexed_at) AS last_indexed, COUNT(*) AS file_count
-       FROM code_files
-       GROUP BY repo_root
-       HAVING MAX(indexed_at) < ?
-       ORDER BY last_indexed ASC
-       LIMIT ?`,
-    )
-    .all(codeCutoffIso, limit) as unknown as Array<{
+  const rawRepoRows = (
+    project
+      ? db
+          .prepare(
+            `SELECT repo_root, MAX(indexed_at) AS last_indexed, COUNT(*) AS file_count
+             FROM code_files
+             GROUP BY repo_root
+             HAVING MAX(indexed_at) < ?
+             ORDER BY last_indexed ASC`,
+          )
+          .all(codeCutoffIso)
+      : db
+          .prepare(
+            `SELECT repo_root, MAX(indexed_at) AS last_indexed, COUNT(*) AS file_count
+             FROM code_files
+             GROUP BY repo_root
+             HAVING MAX(indexed_at) < ?
+             ORDER BY last_indexed ASC
+             LIMIT ?`,
+          )
+          .all(codeCutoffIso, limit)
+  ) as unknown as Array<{
     repo_root: string;
     last_indexed: string;
     file_count: number;
   }>;
+
+  const repoRows = project
+    ? rawRepoRows.filter((r) => isRepoRelevant!(r.repo_root)).slice(0, limit)
+    : rawRepoRows;
 
   for (const r of repoRows) {
     const hrs = Math.max(1, Math.round((nowMs - Date.parse(r.last_indexed)) / 3_600_000));
@@ -1867,29 +2318,32 @@ export function collectRefreshRequests(
   // 4. Active non-archived notes older than staleDays (not recently verified)
   if (high.length + medium.length < limit) {
     const noteCutoffIso = new Date(nowMs - staleDays * 86_400_000).toISOString();
-    const agedRows = db
-      .prepare(
-        `WITH latest_ver AS (
-           SELECT target_id, status, checked_at,
-                  ROW_NUMBER() OVER (PARTITION BY target_id ORDER BY checked_at DESC, id DESC) AS rn
-           FROM verifications
-           WHERE target_type = 'note'
-         )
-         SELECT n.id, n.title, n.updated_at
-         FROM notes n
-         LEFT JOIN latest_ver lv ON lv.target_id = n.id AND lv.rn = 1
-         WHERE n.is_archived = 0
-           AND n.id NOT IN ('idx-master', 'idx-facts')
-           AND n.status NOT IN ('evergreen', 'superseded', 'archived')
-           AND n.updated_at < ?
-           AND (lv.status IS NULL OR lv.status != 'verified' OR lv.checked_at < ?)
-           ${project ? "AND LOWER(n.project) = ?" : ""}
-         ORDER BY n.updated_at ASC
-         LIMIT ?`,
+    const agedSql = `
+      WITH latest_ver AS (
+        SELECT target_id, status, checked_at,
+               ROW_NUMBER() OVER (PARTITION BY target_id ORDER BY checked_at DESC, id DESC) AS rn
+        FROM verifications
+        WHERE target_type = 'note'
       )
-      .all(
-        ...(project ? [noteCutoffIso, noteCutoffIso, project, limit * 2] : [noteCutoffIso, noteCutoffIso, limit * 2]),
-      ) as unknown as Array<{ id: string; title: string; updated_at: string }>;
+      SELECT n.id, n.project, n.title, n.updated_at
+      FROM notes n
+      LEFT JOIN latest_ver lv ON lv.target_id = n.id AND lv.rn = 1
+      WHERE n.is_archived = 0
+        AND n.id NOT IN ('idx-master', 'idx-facts')
+        AND n.status NOT IN ('evergreen', 'superseded', 'archived')
+        AND n.updated_at < ?
+        AND (lv.status IS NULL OR lv.status != 'verified' OR lv.checked_at < ?)
+      ORDER BY n.updated_at ASC
+      ${project ? "" : "LIMIT ?"}`;
+    const rawAgedRows = (
+      project
+        ? db.prepare(agedSql).all(noteCutoffIso, noteCutoffIso)
+        : db.prepare(agedSql).all(noteCutoffIso, noteCutoffIso, limit * 2)
+    ) as unknown as Array<{ id: string; project: string | null; title: string; updated_at: string }>;
+
+    const agedRows = project
+      ? rawAgedRows.filter((n) => normalizeProjectSlug(n.project) === project).slice(0, limit * 2)
+      : rawAgedRows;
 
     for (const n of agedRows) {
       const days = Math.max(1, Math.floor((nowMs - Date.parse(n.updated_at)) / 86_400_000));
@@ -1907,20 +2361,57 @@ export function collectRefreshRequests(
   return [...high, ...medium, ...low].slice(0, limit);
 }
 
-export function getVerificationSummary(db: DatabaseSync, limit = 20): VerificationSummary {
-  const rows = db
+export function getVerificationSummary(
+  db: DatabaseSync,
+  limitOrOpts?: number | { limit?: number; project?: string },
+): VerificationSummary {
+  const limit = typeof limitOrOpts === "number" ? limitOrOpts : (limitOrOpts?.limit ?? 20);
+  const normProject =
+    typeof limitOrOpts === "number" ? null : normalizeProjectSlug(limitOrOpts?.project);
+
+  const rawRows = db
     .prepare(
       `WITH latest AS (
          SELECT id, target_type, target_id, status, confidence, issue_kind, detail, evidence_path, checked_at,
                 ROW_NUMBER() OVER (PARTITION BY target_type, target_id ORDER BY checked_at DESC, id DESC) AS rn
          FROM verifications
        )
-       SELECT id, target_type, target_id, status, confidence, issue_kind, detail, evidence_path, checked_at
-       FROM latest
-       WHERE rn = 1
-       ORDER BY checked_at DESC, id DESC`,
+       SELECT l.id, l.target_type, l.target_id, l.status, l.confidence, l.issue_kind, l.detail, l.evidence_path, l.checked_at,
+              n.id AS note_id, n.project AS note_project, n.is_archived AS note_archived, n.status AS note_status,
+              f.id AS fact_id, f.project AS fact_project, f.valid_until AS fact_valid_until
+       FROM latest l
+       LEFT JOIN notes n ON l.target_type = 'note' AND n.id = l.target_id
+       LEFT JOIN facts f ON l.target_type = 'fact' AND f.id = l.target_id
+       WHERE l.rn = 1
+       ORDER BY l.checked_at DESC, l.id DESC`,
     )
-    .all() as unknown as RawVerificationRow[];
+    .all() as unknown as ScopedVerificationRow[];
+
+  const isRepoRelevant = normProject ? buildProjectRepoMatcher(db, normProject) : null;
+  const rows = normProject
+    ? rawRows.filter((r) => {
+        if (r.target_type === "note") {
+          return (
+            r.note_id != null &&
+            r.note_archived === 0 &&
+            r.note_status !== "superseded" &&
+            r.note_status !== "archived" &&
+            normalizeProjectSlug(r.note_project) === normProject
+          );
+        }
+        if (r.target_type === "fact") {
+          return (
+            r.fact_id != null &&
+            r.fact_valid_until == null &&
+            normalizeProjectSlug(r.fact_project) === normProject
+          );
+        }
+        if (r.target_type === "repo") {
+          return isRepoRelevant!(r.target_id);
+        }
+        return false;
+      })
+    : rawRows;
 
   let verifiedCount = 0;
   let staleCount = 0;
@@ -1945,6 +2436,7 @@ export function getVerificationSummary(db: DatabaseSync, limit = 20): Verificati
   }
 
   return {
+    project: normProject,
     verifiedCount,
     staleCount,
     driftedCount,

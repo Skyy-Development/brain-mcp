@@ -54,8 +54,9 @@ export function formatMaintainCompact(result: Record<string, unknown>): string {
   if ("telemetry" in result && "activeNotes" in result) {
     const s = result as unknown as VaultStats;
     const t = s.telemetry;
+    const scope = s.project ? ` proj:${s.project} |` : "";
     const lines = [
-      `STATS notes:${s.activeNotes} active / ${s.archivedNotes} archived | sections:${s.sectionCount} | edges:${s.edgeCount} (dangling:${s.danglingLinkCount})`,
+      `STATS${scope} notes:${s.activeNotes} active / ${s.archivedNotes} archived | sections:${s.sectionCount} | edges:${s.edgeCount} (dangling:${s.danglingLinkCount})`,
       `SAVINGS served:${t.totalServedTokens}t vs baseline:${t.totalBaselineTokens}t | saved:${t.totalSavedTokens}t (${t.savingsPercent.toFixed(1)}%) | p95:${t.p95LatencyMs.toFixed(1)}ms | 304_hits:${t.cacheHits304}`,
     ];
     if (s.projects.length > 0) {

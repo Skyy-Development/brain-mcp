@@ -6,7 +6,14 @@ import type { DatabaseSync } from "node:sqlite";
 import { sha256, toPosixRelPath } from "../core/fs-atomic.js";
 import { scanSecrets, SecurityError } from "../core/security.js";
 import type { VaultDatabase } from "./db.js";
-import { fetchGitHubRepoSnapshot, parseGitHubRepo } from "./github.js";
+import {
+  fetchGitHubCommitsAtSha,
+  fetchGitHubRepoSnapshot,
+  fetchGitHubTarballAtSha,
+  parseGitHubRepo,
+  resolveGitHubRefSha,
+  type ParsedGitHubRepo,
+} from "./github.js";
 import { buildFtsMatchQuery, searchVaultNotes } from "./search.js";
 
 const SKIP_DIRS = new Set([
@@ -943,7 +950,11 @@ function resolveImportPath(
   return null;
 }
 
-function readGitCommits(repoRoot: string, maxCommits: number): { gitAvailable: boolean; commits: ParsedCommit[] } {
+function readGitCommits(
+  repoRoot: string,
+  maxCommits: number,
+  rev?: string,
+): { gitAvailable: boolean; commits: ParsedCommit[] } {
   if (maxCommits <= 0) return { gitAvailable: true, commits: [] };
   let output: string;
   try {
@@ -951,6 +962,7 @@ function readGitCommits(repoRoot: string, maxCommits: number): { gitAvailable: b
       "git",
       [
         "log",
+        ...(rev ? [rev] : []),
         "-n",
         String(maxCommits),
         "--date=iso-strict",
@@ -2423,4 +2435,901 @@ export function checkRepoHeadChanged(db: DatabaseSync, repoRoot: string): RepoHe
   } catch {
     return { changed: false, currentHead: null, indexedHead };
   }
+}
+
+const FULL_SHA_RE = /^[0-9a-f]{40}$/i;
+const MAX_HISTORICAL_SNAPSHOTS = 6;
+
+export interface HistoricalFileEntry {
+  relPath: string;
+  language: string;
+  content: string;
+}
+
+export interface HistoricalDepEntry {
+  sourcePath: string;
+  targetSpec: string;
+  resolvedPath: string | null;
+}
+
+export interface HistoricalRepoSnapshot {
+  repoRoot: string;
+  commitSha: string;
+  ref?: string;
+  source: "cache" | "git" | "github";
+  useHeadIndex: boolean;
+  files: HistoricalFileEntry[];
+  symbols: CodeSymbolRecord[];
+  deps: HistoricalDepEntry[];
+}
+
+export interface ResolvedRepoRef {
+  kind: "github" | "git" | "remote";
+  repoKey: string;
+  commitSha: string;
+  ref: string;
+  gh: ParsedGitHubRepo | null;
+  matchesStoredHead: boolean;
+}
+
+interface CachedSnapshotPayload {
+  repoRoot: string;
+  commitSha: string;
+  source: "git" | "github";
+  files: HistoricalFileEntry[];
+  symbols: CodeSymbolRecord[];
+  deps: HistoricalDepEntry[];
+}
+
+const historicalSnapshotCache = new Map<string, CachedSnapshotPayload>();
+
+function getCachedSnapshot(key: string): CachedSnapshotPayload | undefined {
+  const hit = historicalSnapshotCache.get(key);
+  if (!hit) return undefined;
+  historicalSnapshotCache.delete(key);
+  historicalSnapshotCache.set(key, hit);
+  return hit;
+}
+
+function setCachedSnapshot(key: string, payload: CachedSnapshotPayload): void {
+  if (historicalSnapshotCache.has(key)) {
+    historicalSnapshotCache.delete(key);
+  } else if (historicalSnapshotCache.size >= MAX_HISTORICAL_SNAPSHOTS) {
+    const oldest = historicalSnapshotCache.keys().next().value;
+    if (oldest !== undefined) historicalSnapshotCache.delete(oldest);
+  }
+  historicalSnapshotCache.set(key, payload);
+}
+
+function getDefaultIndexedRepo(db: DatabaseSync): string | undefined {
+  const row = db
+    .prepare("SELECT repo_root FROM code_files ORDER BY indexed_at DESC LIMIT 1")
+    .get() as { repo_root?: string } | undefined;
+  if (row?.repo_root) return row.repo_root;
+  const cRow = db
+    .prepare("SELECT repo_root FROM code_commits ORDER BY committed_at DESC LIMIT 1")
+    .get() as { repo_root?: string } | undefined;
+  return cRow?.repo_root;
+}
+
+export function extractRequestedRef(
+  repoRoot?: string,
+  branch?: string,
+  commitSha?: string,
+): string | undefined {
+  const ghFromArg = repoRoot ? parseGitHubRepo(repoRoot) : null;
+  const raw = commitSha?.trim() || branch?.trim() || ghFromArg?.branchFromUrl || "";
+  return raw || undefined;
+}
+
+export function resolveLocalGitRefSha(repoDir: string, ref: string): string {
+  const clean = ref.trim();
+  if (!clean || clean.startsWith("-") || /[\0\r\n]/.test(clean)) {
+    throw new Error(`Invalid Git ref "${ref}" for repository "${repoDir}".`);
+  }
+  try {
+    const out = execFileSync("git", ["rev-parse", "--verify", `${clean}^{commit}`], {
+      cwd: repoDir,
+      encoding: "utf8",
+      timeout: 5_000,
+      stdio: ["ignore", "pipe", "pipe"],
+      windowsHide: true,
+    })
+      .trim()
+      .toLowerCase();
+    if (!FULL_SHA_RE.test(out)) {
+      throw new Error(`Git ref "${clean}" did not resolve to a commit SHA in "${repoDir}".`);
+    }
+    return out;
+  } catch (err) {
+    if (err instanceof Error && err.message.startsWith("Git ref ")) throw err;
+    throw new Error(`Git ref "${clean}" not found in "${repoDir}".`);
+  }
+}
+
+function canUseLocalHeadIndex(db: DatabaseSync, repoKey: string, resolvedSha: string): boolean {
+  const storedHead = getStoredCodeHead(db, repoKey)?.toLowerCase();
+  if (!storedHead || storedHead !== resolvedSha) return false;
+  const row = db
+    .prepare(
+      `SELECT COUNT(*) AS total,
+              SUM(CASE WHEN commit_sha IS NULL OR LOWER(commit_sha) != ? THEN 1 ELSE 0 END) AS mismatched
+       FROM code_files
+       WHERE repo_root = ?`,
+    )
+    .get(resolvedSha, repoKey) as { total: number; mismatched: number | null } | undefined;
+  return Boolean(row && row.total > 0 && (row.mismatched ?? 0) === 0);
+}
+
+function canUseGitHubHeadIndex(db: DatabaseSync, repoKey: string, resolvedSha: string): boolean {
+  const storedHead = getStoredCodeHead(db, repoKey)?.toLowerCase();
+  if (!storedHead || storedHead !== resolvedSha) return false;
+  const row = db
+    .prepare(
+      `SELECT COUNT(*) AS total,
+              SUM(CASE WHEN content IS NOT NULL AND LOWER(commit_sha) = ? THEN 1 ELSE 0 END) AS matched
+       FROM code_files
+       WHERE repo_root = ?`,
+    )
+    .get(resolvedSha, repoKey) as { total: number; matched: number | null } | undefined;
+  return Boolean(row && row.total > 0 && (row.matched ?? 0) === row.total);
+}
+
+function getCleanHeadForRepo(db: DatabaseSync, repoKey: string | null): string | null {
+  if (!repoKey) return null;
+  const storedHead = getStoredCodeHead(db, repoKey)?.toLowerCase() ?? null;
+  if (!storedHead) return null;
+  if (path.isAbsolute(repoKey)) {
+    return canUseLocalHeadIndex(db, repoKey, storedHead) ? storedHead : null;
+  }
+  return storedHead;
+}
+
+export function resolveRemoteIngestedRefSha(
+  db: DatabaseSync,
+  repoKey: string,
+  requestedRef: string,
+  includeCommitsTable = false,
+): { commitSha: string; matchesStoredHead: boolean } {
+  const normReq = requestedRef.trim().toLowerCase();
+  const storedHead = getStoredCodeHead(db, repoKey)?.toLowerCase() ?? null;
+
+  const candidates = new Set<string>();
+  if (storedHead) candidates.add(storedHead);
+  const revRows = db
+    .prepare("SELECT DISTINCT LOWER(commit_sha) AS sha FROM code_file_revs WHERE repo_root = ?")
+    .all(repoKey) as Array<{ sha: string }>;
+  for (const r of revRows) {
+    if (r.sha) candidates.add(r.sha);
+  }
+  if (includeCommitsTable) {
+    const commitRows = db
+      .prepare("SELECT DISTINCT LOWER(sha) AS sha FROM code_commits WHERE repo_root = ?")
+      .all(repoKey) as Array<{ sha: string }>;
+    for (const r of commitRows) {
+      if (r.sha) candidates.add(r.sha);
+    }
+  }
+
+  if (candidates.has(normReq)) {
+    return { commitSha: normReq, matchesStoredHead: Boolean(storedHead && normReq === storedHead) };
+  }
+
+  if (COMMIT_SHA_RE.test(normReq)) {
+    const matches = Array.from(candidates).filter((sha) => sha.startsWith(normReq));
+    if (matches.length === 1) {
+      const resolved = matches[0]!;
+      return { commitSha: resolved, matchesStoredHead: Boolean(storedHead && resolved === storedHead) };
+    }
+    if (matches.length > 1) {
+      throw new Error(
+        `Ambiguous ref "${requestedRef}" for repository "${repoKey}" (matches ${matches.length} commits).`,
+      );
+    }
+  }
+
+  throw new Error(`Ref "${requestedRef}" not found for repository "${repoKey}".`);
+}
+
+export async function resolveRepoRef(
+  db: DatabaseSync,
+  opts: { repoRoot?: string; branch?: string; commitSha?: string; includeCommitsTable?: boolean },
+): Promise<ResolvedRepoRef> {
+  const ghFromArg = opts.repoRoot ? parseGitHubRepo(opts.repoRoot) : null;
+  const requestedRef = extractRequestedRef(opts.repoRoot, opts.branch, opts.commitSha);
+  if (!requestedRef) {
+    throw new Error("resolveRepoRef requires an explicit branch, commitSha, or GitHub /tree/<branch> URL.");
+  }
+
+  const repoKey = ghFromArg
+    ? ghFromArg.canonicalUrl
+    : (resolveStoredRepoKey(db, opts.repoRoot) ?? getDefaultIndexedRepo(db));
+  if (!repoKey) {
+    throw new Error(
+      `No indexed repository found to resolve ref "${requestedRef}". Pass repo_root or index a repository first.`,
+    );
+  }
+
+  const gh = ghFromArg ?? parseGitHubRepo(repoKey);
+  const storedHead = getStoredCodeHead(db, repoKey)?.toLowerCase() ?? null;
+
+  if (gh) {
+    let resolvedSha: string;
+    if (FULL_SHA_RE.test(requestedRef) && storedHead && requestedRef.toLowerCase() === storedHead) {
+      resolvedSha = storedHead;
+    } else {
+      const resolved = await resolveGitHubRefSha(gh, requestedRef);
+      resolvedSha = resolved.commitSha;
+    }
+    return {
+      kind: "github",
+      repoKey: gh.canonicalUrl,
+      commitSha: resolvedSha,
+      ref: requestedRef,
+      gh,
+      matchesStoredHead: Boolean(storedHead && resolvedSha === storedHead),
+    };
+  }
+
+  if (path.isAbsolute(repoKey) && fs.existsSync(repoKey) && fs.statSync(repoKey).isDirectory()) {
+    const resolvedSha = resolveLocalGitRefSha(repoKey, requestedRef);
+    return {
+      kind: "git",
+      repoKey,
+      commitSha: resolvedSha,
+      ref: requestedRef,
+      gh: null,
+      matchesStoredHead: Boolean(storedHead && resolvedSha === storedHead),
+    };
+  }
+
+  const remote = resolveRemoteIngestedRefSha(db, repoKey, requestedRef, Boolean(opts.includeCommitsTable));
+  return {
+    kind: "remote",
+    repoKey,
+    commitSha: remote.commitSha,
+    ref: requestedRef,
+    gh: null,
+    matchesStoredHead: remote.matchesStoredHead,
+  };
+}
+
+function buildSnapshotArtifacts(
+  repoKey: string,
+  files: HistoricalFileEntry[],
+): { files: HistoricalFileEntry[]; symbols: CodeSymbolRecord[]; deps: HistoricalDepEntry[] } {
+  const sortedFiles = [...files].sort((a, b) => a.relPath.localeCompare(b.relPath));
+  const knownFiles = new Set<string>(sortedFiles.map((f) => f.relPath));
+  const symbols: CodeSymbolRecord[] = [];
+  const deps: HistoricalDepEntry[] = [];
+  let nextSymId = 1;
+
+  for (const f of sortedFiles) {
+    const ext = path.extname(f.relPath).toLowerCase();
+    const codeLang = EXT_TO_LANG[ext];
+    if (!codeLang) continue;
+
+    for (const s of extractSymbols(f.content, codeLang)) {
+      symbols.push({
+        id: nextSymId++,
+        repoRoot: repoKey,
+        relPath: f.relPath,
+        name: s.name,
+        kind: s.kind,
+        signature: s.signature,
+        startLine: s.startLine,
+        endLine: s.endLine,
+      });
+    }
+
+    for (const spec of extractImportSpecs(f.content, codeLang)) {
+      deps.push({
+        sourcePath: f.relPath,
+        targetSpec: spec,
+        resolvedPath: resolveImportPath(f.relPath, spec, codeLang, knownFiles),
+      });
+    }
+  }
+
+  return { files: sortedFiles, symbols, deps };
+}
+
+function loadGitSnapshotAtSha(
+  repoDir: string,
+  resolvedSha: string,
+): { files: HistoricalFileEntry[]; symbols: CodeSymbolRecord[]; deps: HistoricalDepEntry[] } {
+  const treeOut = execFileSync("git", ["ls-tree", "-r", "-l", "-z", resolvedSha], {
+    cwd: repoDir,
+    encoding: "utf8",
+    maxBuffer: 16 * 1024 * 1024,
+    timeout: 15_000,
+    stdio: ["ignore", "pipe", "pipe"],
+    windowsHide: true,
+  });
+
+  const candidates: Array<{ relPath: string; language: string; blobSha: string; size: number }> = [];
+  let totalEstimatedBytes = 0;
+
+  for (const entry of treeOut.split("\0")) {
+    if (!entry) continue;
+    const tabIdx = entry.indexOf("\t");
+    if (tabIdx < 0) continue;
+    const meta = entry.slice(0, tabIdx);
+    const relPath = entry.slice(tabIdx + 1).replace(/\\/g, "/");
+    if (!relPath || hasSkippedDirSegment(relPath)) continue;
+
+    const m = /^100\d{3} blob ([0-9a-f]{40})\s+(\d+)$/.exec(meta);
+    if (!m?.[1] || !m[2]) continue;
+
+    const size = Number.parseInt(m[2], 10);
+    if (!Number.isFinite(size) || size > MAX_FILE_BYTES) continue;
+
+    const ext = path.extname(relPath).toLowerCase();
+    const language = EXT_TO_LANG[ext];
+    if (!language) continue;
+
+    candidates.push({ relPath, language, blobSha: m[1], size });
+    totalEstimatedBytes += size + 64;
+    if (candidates.length >= DEFAULT_MAX_FILES) break;
+  }
+
+  if (candidates.length === 0) {
+    return { files: [], symbols: [], deps: [] };
+  }
+
+  const uniqueBlobShas = Array.from(new Set(candidates.map((c) => c.blobSha)));
+  const maxBuf = Math.min(200 * 1024 * 1024, Math.max(32 * 1024 * 1024, totalEstimatedBytes + 4 * 1024 * 1024));
+  const rawBatch = execFileSync("git", ["cat-file", "--batch"], {
+    cwd: repoDir,
+    input: `${uniqueBlobShas.join("\n")}\n`,
+    maxBuffer: maxBuf,
+    timeout: 30_000,
+    stdio: ["pipe", "pipe", "pipe"],
+    windowsHide: true,
+  });
+
+  const blobContents = new Map<string, string>();
+  let pos = 0;
+  while (pos < rawBatch.length) {
+    const nlIdx = rawBatch.indexOf(0x0a, pos);
+    if (nlIdx < 0) break;
+    const headerLine = rawBatch.subarray(pos, nlIdx).toString("utf8").trim();
+    pos = nlIdx + 1;
+    if (!headerLine) continue;
+
+    const parts = headerLine.split(" ");
+    const sha = parts[0] ?? "";
+    if (parts[1] === "missing" || parts.length < 3) continue;
+    const size = Number.parseInt(parts[2] ?? "", 10);
+    if (!Number.isFinite(size) || size < 0 || pos + size > rawBatch.length) break;
+
+    const blobBuf = rawBatch.subarray(pos, pos + size);
+    pos += size;
+    if (pos < rawBatch.length && rawBatch[pos] === 0x0d) pos++;
+    if (pos < rawBatch.length && rawBatch[pos] === 0x0a) pos++;
+
+    const text = bufferToUtf8IfText(blobBuf);
+    if (text !== null) {
+      blobContents.set(sha, text);
+    }
+  }
+
+  const files: HistoricalFileEntry[] = [];
+  for (const c of candidates) {
+    const content = blobContents.get(c.blobSha);
+    if (content === undefined) continue;
+    files.push({ relPath: c.relPath, language: c.language, content });
+  }
+
+  return buildSnapshotArtifacts(repoDir, files);
+}
+
+export async function loadHistoricalRepoSnapshot(
+  vdb: VaultDatabase,
+  opts: { repoRoot?: string; branch?: string; commitSha?: string; resolved?: ResolvedRepoRef },
+): Promise<HistoricalRepoSnapshot> {
+  const resolved =
+    opts.resolved ??
+    (await resolveRepoRef(vdb.db, {
+      repoRoot: opts.repoRoot,
+      branch: opts.branch,
+      commitSha: opts.commitSha,
+    }));
+
+  const cacheKey = `${resolved.repoKey}@${resolved.commitSha}`;
+
+  if (resolved.kind === "git") {
+    if (canUseLocalHeadIndex(vdb.db, resolved.repoKey, resolved.commitSha)) {
+      return {
+        repoRoot: resolved.repoKey,
+        commitSha: resolved.commitSha,
+        ref: resolved.ref,
+        source: "cache",
+        useHeadIndex: true,
+        files: [],
+        symbols: [],
+        deps: [],
+      };
+    }
+
+    const cached = getCachedSnapshot(cacheKey);
+    if (cached) {
+      return { ...cached, ref: resolved.ref, useHeadIndex: false };
+    }
+
+    const artifacts = loadGitSnapshotAtSha(resolved.repoKey, resolved.commitSha);
+    const payload: CachedSnapshotPayload = {
+      repoRoot: resolved.repoKey,
+      commitSha: resolved.commitSha,
+      source: "git",
+      ...artifacts,
+    };
+    setCachedSnapshot(cacheKey, payload);
+    return { ...payload, ref: resolved.ref, useHeadIndex: false };
+  }
+
+  if (resolved.kind === "github" && resolved.gh) {
+    if (canUseGitHubHeadIndex(vdb.db, resolved.repoKey, resolved.commitSha)) {
+      return {
+        repoRoot: resolved.repoKey,
+        commitSha: resolved.commitSha,
+        ref: resolved.ref,
+        source: "cache",
+        useHeadIndex: true,
+        files: [],
+        symbols: [],
+        deps: [],
+      };
+    }
+
+    const cached = getCachedSnapshot(cacheKey);
+    if (cached) {
+      return { ...cached, ref: resolved.ref, useHeadIndex: false };
+    }
+
+    const extracted = await fetchGitHubTarballAtSha(resolved.gh, resolved.commitSha);
+    const codeFiles: HistoricalFileEntry[] = [];
+    const otherTextFiles: HistoricalFileEntry[] = [];
+    for (const entry of extracted) {
+      const relPath = normalizeRemoteRelPath(entry.relPath);
+      if (!relPath || hasSkippedDirSegment(relPath)) continue;
+      const ext = path.extname(relPath).toLowerCase();
+      const codeLang = EXT_TO_LANG[ext];
+      if (codeLang && codeFiles.length >= DEFAULT_MAX_FILES) continue;
+      if (!codeLang && otherTextFiles.length >= DEFAULT_MAX_FILES) continue;
+      const text = bufferToUtf8IfText(entry.content);
+      if (text === null) continue;
+      if (codeLang) {
+        codeFiles.push({ relPath, language: codeLang, content: text });
+      } else {
+        otherTextFiles.push({ relPath, language: "text", content: text });
+      }
+    }
+
+    const artifacts = buildSnapshotArtifacts(resolved.repoKey, [...codeFiles, ...otherTextFiles]);
+    const payload: CachedSnapshotPayload = {
+      repoRoot: resolved.repoKey,
+      commitSha: resolved.commitSha,
+      source: "github",
+      ...artifacts,
+    };
+    setCachedSnapshot(cacheKey, payload);
+    return { ...payload, ref: resolved.ref, useHeadIndex: false };
+  }
+
+  // Remotely ingested (non-GitHub, non-local) repository
+  if (resolved.matchesStoredHead) {
+    const headCount =
+      (
+        vdb.db
+          .prepare("SELECT COUNT(*) AS cnt FROM code_files WHERE repo_root = ?")
+          .get(resolved.repoKey) as { cnt: number } | undefined
+      )?.cnt ?? 0;
+    if (headCount > 0) {
+      return {
+        repoRoot: resolved.repoKey,
+        commitSha: resolved.commitSha,
+        ref: resolved.ref,
+        source: "cache",
+        useHeadIndex: true,
+        files: [],
+        symbols: [],
+        deps: [],
+      };
+    }
+  }
+
+  const revRows = vdb.db
+    .prepare(
+      `SELECT rel_path, language, content
+       FROM code_file_revs
+       WHERE repo_root = ? AND LOWER(commit_sha) = ?
+       ORDER BY rel_path ASC`,
+    )
+    .all(resolved.repoKey, resolved.commitSha) as Array<{
+    rel_path: string;
+    language: string;
+    content: string;
+  }>;
+
+  if (revRows.length === 0) {
+    throw new Error(`Ref "${resolved.ref}" not found for repository "${resolved.repoKey}".`);
+  }
+
+  const files: HistoricalFileEntry[] = revRows.map((r) => ({
+    relPath: r.rel_path,
+    language: r.language,
+    content: r.content,
+  }));
+  const artifacts = buildSnapshotArtifacts(resolved.repoKey, files);
+  return {
+    repoRoot: resolved.repoKey,
+    commitSha: resolved.commitSha,
+    ref: resolved.ref,
+    source: "cache",
+    useHeadIndex: false,
+    ...artifacts,
+  };
+}
+
+function searchSnapshotSymbols(
+  symbols: CodeSymbolRecord[],
+  query: string,
+  kind: string | undefined,
+  limit: number,
+): CodeSymbolRecord[] {
+  const qLower = query.trim().toLowerCase();
+  if (!qLower) return [];
+  const kindLower = kind?.trim().toLowerCase() || undefined;
+  const tokens = qLower.match(/[a-z0-9_]+/g) ?? [];
+
+  const primary: Array<{ rank: number; sym: CodeSymbolRecord }> = [];
+  const fallback: Array<{ hits: number; sym: CodeSymbolRecord }> = [];
+
+  for (const s of symbols) {
+    if (kindLower && s.kind.toLowerCase() !== kindLower) continue;
+    const nameL = s.name.toLowerCase();
+    const sigL = s.signature.toLowerCase();
+    const pathL = s.relPath.toLowerCase();
+    const hay = `${nameL} ${sigL} ${pathL} ${s.kind.toLowerCase()}`;
+
+    if (nameL === qLower) primary.push({ rank: 0, sym: s });
+    else if (nameL.startsWith(qLower)) primary.push({ rank: 1, sym: s });
+    else if (nameL.includes(qLower)) primary.push({ rank: 2, sym: s });
+    else if (sigL.includes(qLower)) primary.push({ rank: 3, sym: s });
+    else if (tokens.length > 0 && tokens.every((t) => hay.includes(t))) primary.push({ rank: 4, sym: s });
+    else if (pathL.includes(qLower)) primary.push({ rank: 5, sym: s });
+    else if (tokens.length > 1) {
+      const matchedTokens = tokens.filter((t) => hay.includes(t)).length;
+      if (matchedTokens > 0) fallback.push({ hits: matchedTokens, sym: s });
+    }
+  }
+
+  if (primary.length > 0) {
+    primary.sort(
+      (a, b) =>
+        a.rank - b.rank ||
+        a.sym.name.localeCompare(b.sym.name) ||
+        a.sym.relPath.localeCompare(b.sym.relPath) ||
+        a.sym.startLine - b.sym.startLine,
+    );
+    return primary.slice(0, limit).map((x) => x.sym);
+  }
+
+  fallback.sort(
+    (a, b) =>
+      b.hits - a.hits ||
+      a.sym.name.localeCompare(b.sym.name) ||
+      a.sym.relPath.localeCompare(b.sym.relPath) ||
+      a.sym.startLine - b.sym.startLine,
+  );
+  return fallback.slice(0, limit).map((x) => x.sym);
+}
+
+function filterCommitsInMemory(
+  commits: CodeCommitRecord[],
+  query: string | undefined,
+  file: string | undefined,
+  limit: number,
+): CodeCommitRecord[] {
+  const fileNorm = file?.trim().replace(/\\/g, "/").replace(/^\.\//, "").toLowerCase() ?? "";
+  const byFile = fileNorm ? commits.filter((c) => matchesFileFilter(c.files, fileNorm)) : commits;
+  const qLower = query?.trim().toLowerCase() ?? "";
+  if (!qLower) return byFile.slice(0, limit);
+
+  const tokens = qLower.match(/[a-z0-9_]+/g) ?? [];
+  const primary: CodeCommitRecord[] = [];
+  const fallback: CodeCommitRecord[] = [];
+
+  for (const c of byFile) {
+    const hay = `${c.subject}\n${c.files.join("\n")}\n${c.sha}`.toLowerCase();
+    if (hay.includes(qLower) || (tokens.length > 0 && tokens.every((t) => hay.includes(t)))) {
+      primary.push(c);
+    } else if (tokens.length > 1 && tokens.some((t) => hay.includes(t))) {
+      fallback.push(c);
+    }
+  }
+
+  return (primary.length > 0 ? primary : fallback).slice(0, limit);
+}
+
+async function searchCodeSymbolsWithResolved(
+  vdb: VaultDatabase,
+  opts: SearchCodeSymbolsOptions,
+  resolved: ResolvedRepoRef,
+): Promise<{ repoRoot: string | null; commitSha: string | null; ref?: string; items: CodeSymbolRecord[] }> {
+  const limit = Math.max(1, Math.min(50, opts.limit ?? 15));
+  const snap = await loadHistoricalRepoSnapshot(vdb, { resolved });
+  if (snap.useHeadIndex) {
+    const items = searchCodeSymbols(vdb.db, {
+      query: opts.query,
+      repoRoot: snap.repoRoot,
+      kind: opts.kind,
+      limit,
+    });
+    return { repoRoot: snap.repoRoot, commitSha: snap.commitSha, ref: snap.ref, items };
+  }
+  const items = searchSnapshotSymbols(snap.symbols, opts.query, opts.kind, limit);
+  return { repoRoot: snap.repoRoot, commitSha: snap.commitSha, ref: snap.ref, items };
+}
+
+export async function searchCodeSymbolsAtRef(
+  vdb: VaultDatabase,
+  opts: SearchCodeSymbolsOptions & { branch?: string; commitSha?: string },
+): Promise<{ repoRoot: string | null; commitSha: string | null; ref?: string; items: CodeSymbolRecord[] }> {
+  const requestedRef = extractRequestedRef(opts.repoRoot, opts.branch, opts.commitSha);
+  if (!requestedRef) {
+    const items = searchCodeSymbols(vdb.db, opts);
+    const repoRoot =
+      resolveStoredRepoKey(vdb.db, opts.repoRoot) ??
+      (items.length > 0 && items.every((i) => i.repoRoot === items[0]!.repoRoot)
+        ? items[0]!.repoRoot
+        : null);
+    return { repoRoot, commitSha: getCleanHeadForRepo(vdb.db, repoRoot), items };
+  }
+
+  const resolved = await resolveRepoRef(vdb.db, {
+    repoRoot: opts.repoRoot,
+    branch: opts.branch,
+    commitSha: opts.commitSha,
+  });
+  return searchCodeSymbolsWithResolved(vdb, opts, resolved);
+}
+
+export async function getCodeDependenciesAtRef(
+  vdb: VaultDatabase,
+  opts: GetCodeDependenciesOptions & { branch?: string; commitSha?: string },
+): Promise<CodeDependenciesResult & { commitSha: string | null; ref?: string }> {
+  const requestedRef = extractRequestedRef(opts.repoRoot, opts.branch, opts.commitSha);
+  if (!requestedRef) {
+    const res = getCodeDependencies(vdb.db, opts);
+    return { ...res, commitSha: getCleanHeadForRepo(vdb.db, res.repoRoot || null) };
+  }
+
+  const snap = await loadHistoricalRepoSnapshot(vdb, {
+    repoRoot: opts.repoRoot,
+    branch: opts.branch,
+    commitSha: opts.commitSha,
+  });
+  if (snap.useHeadIndex) {
+    const res = getCodeDependencies(vdb.db, { file: opts.file, repoRoot: snap.repoRoot });
+    return { ...res, commitSha: snap.commitSha, ref: snap.ref };
+  }
+
+  const normFile = opts.file.trim().replace(/\\/g, "/").replace(/^\.\//, "");
+  if (!normFile) {
+    return {
+      file: "",
+      repoRoot: snap.repoRoot,
+      imports: [],
+      importedBy: [],
+      commitSha: snap.commitSha,
+      ref: snap.ref,
+    };
+  }
+
+  let matched = snap.files.find((f) => f.relPath === normFile);
+  if (!matched) {
+    const suffix = `/${normFile}`;
+    matched = snap.files
+      .filter((f) => f.relPath.endsWith(suffix))
+      .sort((a, b) => a.relPath.length - b.relPath.length)[0];
+  }
+  if (!matched) {
+    const lower = normFile.toLowerCase();
+    const lowerSuffix = `/${lower}`;
+    matched = snap.files
+      .filter((f) => f.relPath.toLowerCase() === lower || f.relPath.toLowerCase().endsWith(lowerSuffix))
+      .sort((a, b) => a.relPath.length - b.relPath.length)[0];
+  }
+
+  const resolvedFile = matched?.relPath ?? normFile;
+  const imports = snap.deps
+    .filter((d) => d.sourcePath === resolvedFile)
+    .map((d) => ({ targetSpec: d.targetSpec, resolvedPath: d.resolvedPath }))
+    .sort((a, b) => a.targetSpec.localeCompare(b.targetSpec));
+
+  const importedBy = Array.from(
+    new Set(snap.deps.filter((d) => d.resolvedPath === resolvedFile).map((d) => d.sourcePath)),
+  ).sort((a, b) => a.localeCompare(b));
+
+  return {
+    file: resolvedFile,
+    repoRoot: snap.repoRoot,
+    imports,
+    importedBy,
+    commitSha: snap.commitSha,
+    ref: snap.ref,
+  };
+}
+
+async function findCodeCommitsWithResolved(
+  vdb: VaultDatabase,
+  opts: FindCodeCommitsOptions,
+  resolved: ResolvedRepoRef,
+): Promise<{ repoRoot: string | null; commitSha: string | null; ref?: string; items: CodeCommitRecord[] }> {
+  const limit = Math.max(1, Math.min(50, opts.limit ?? 15));
+
+  if (resolved.kind === "git") {
+    const fetchCount = Math.max(100, limit * 5);
+    const { gitAvailable, commits } = readGitCommits(resolved.repoKey, fetchCount, resolved.commitSha);
+    if (!gitAvailable) {
+      throw new Error(`Unable to read git log at ${resolved.commitSha} in "${resolved.repoKey}".`);
+    }
+    const mapped: CodeCommitRecord[] = commits.map((c) => ({ repoRoot: resolved.repoKey, ...c }));
+    const items = filterCommitsInMemory(mapped, opts.query, opts.file, limit);
+    return { repoRoot: resolved.repoKey, commitSha: resolved.commitSha, ref: resolved.ref, items };
+  }
+
+  if (resolved.kind === "github" && resolved.gh) {
+    if (resolved.matchesStoredHead) {
+      const topRow = vdb.db
+        .prepare(
+          `SELECT LOWER(sha) AS sha FROM code_commits
+           WHERE repo_root = ?
+           ORDER BY committed_at DESC, rowid DESC
+           LIMIT 1`,
+        )
+        .get(resolved.repoKey) as { sha?: string } | undefined;
+      if (topRow?.sha === resolved.commitSha) {
+        const items = findCodeCommits(vdb.db, {
+          query: opts.query,
+          file: opts.file,
+          repoRoot: resolved.repoKey,
+          limit,
+        });
+        return { repoRoot: resolved.repoKey, commitSha: resolved.commitSha, ref: resolved.ref, items };
+      }
+    }
+
+    const fetched = await fetchGitHubCommitsAtSha(resolved.gh, resolved.commitSha, {
+      limit: Math.max(50, limit * 4),
+    });
+    const mapped: CodeCommitRecord[] = fetched.map((c) => ({ repoRoot: resolved.repoKey, ...c }));
+    const items = filterCommitsInMemory(mapped, opts.query, opts.file, limit);
+    return { repoRoot: resolved.repoKey, commitSha: resolved.commitSha, ref: resolved.ref, items };
+  }
+
+  // Remotely ingested repository
+  if (resolved.matchesStoredHead) {
+    const items = findCodeCommits(vdb.db, {
+      query: opts.query,
+      file: opts.file,
+      repoRoot: resolved.repoKey,
+      limit,
+    });
+    return { repoRoot: resolved.repoKey, commitSha: resolved.commitSha, ref: resolved.ref, items };
+  }
+
+  const targetRow = vdb.db
+    .prepare(
+      "SELECT committed_at FROM code_commits WHERE repo_root = ? AND LOWER(sha) = ? LIMIT 1",
+    )
+    .get(resolved.repoKey, resolved.commitSha) as { committed_at?: string } | undefined;
+  if (!targetRow?.committed_at) {
+    return { repoRoot: resolved.repoKey, commitSha: resolved.commitSha, ref: resolved.ref, items: [] };
+  }
+
+  const rows = vdb.db
+    .prepare(
+      `SELECT repo_root, sha, short_sha, author, committed_at, subject, files_json
+       FROM code_commits
+       WHERE repo_root = ? AND committed_at <= ?
+       ORDER BY committed_at DESC`,
+    )
+    .all(resolved.repoKey, targetRow.committed_at) as unknown as RawCommitRow[];
+  const items = filterCommitsInMemory(rows.map(mapCommitRow), opts.query, opts.file, limit);
+  return { repoRoot: resolved.repoKey, commitSha: resolved.commitSha, ref: resolved.ref, items };
+}
+
+export async function findCodeCommitsAtRef(
+  vdb: VaultDatabase,
+  opts: FindCodeCommitsOptions & { branch?: string; commitSha?: string },
+): Promise<{ repoRoot: string | null; commitSha: string | null; ref?: string; items: CodeCommitRecord[] }> {
+  const requestedRef = extractRequestedRef(opts.repoRoot, opts.branch, opts.commitSha);
+  if (!requestedRef) {
+    const items = findCodeCommits(vdb.db, opts);
+    const repoRoot =
+      resolveStoredRepoKey(vdb.db, opts.repoRoot) ??
+      (items.length > 0 && items.every((i) => i.repoRoot === items[0]!.repoRoot)
+        ? items[0]!.repoRoot
+        : null);
+    return { repoRoot, commitSha: getCleanHeadForRepo(vdb.db, repoRoot), items };
+  }
+
+  const resolved = await resolveRepoRef(vdb.db, {
+    repoRoot: opts.repoRoot,
+    branch: opts.branch,
+    commitSha: opts.commitSha,
+    includeCommitsTable: true,
+  });
+  return findCodeCommitsWithResolved(vdb, opts, resolved);
+}
+
+export async function blameFixAtRef(
+  vdb: VaultDatabase,
+  opts: BlameFixOptions & { branch?: string; commitSha?: string },
+): Promise<BlameFixResult & { commitSha: string | null; ref?: string }> {
+  const requestedRef = extractRequestedRef(opts.repoRoot, opts.branch, opts.commitSha);
+  if (!requestedRef) {
+    const res = blameFix(vdb.db, opts);
+    return { ...res, commitSha: getCleanHeadForRepo(vdb.db, res.repoRoot) };
+  }
+
+  const resolved = await resolveRepoRef(vdb.db, {
+    repoRoot: opts.repoRoot,
+    branch: opts.branch,
+    commitSha: opts.commitSha,
+  });
+
+  const query = opts.query.trim();
+  const limit = Math.max(1, Math.min(30, opts.limit ?? 8));
+  if (!query) {
+    return {
+      query: "",
+      repoRoot: resolved.repoKey,
+      commitSha: resolved.commitSha,
+      ref: resolved.ref,
+      commits: [],
+      symbols: [],
+      notes: [],
+    };
+  }
+
+  const [commitRes, symRes] = await Promise.all([
+    findCodeCommitsWithResolved(
+      vdb,
+      { query, repoRoot: resolved.repoKey, limit: Math.min(50, limit * 3) },
+      resolved,
+    ),
+    searchCodeSymbolsWithResolved(vdb, { query, repoRoot: resolved.repoKey, limit }, resolved),
+  ]);
+
+  const fixCommits: CodeCommitRecord[] = [];
+  const otherCommits: CodeCommitRecord[] = [];
+  for (const c of commitRes.items) {
+    if (FIX_COMMIT_RE.test(c.subject)) fixCommits.push(c);
+    else otherCommits.push(c);
+  }
+  const commits = [...fixCommits, ...otherCommits].slice(0, limit);
+
+  const noteSearch = searchVaultNotes(vdb.db, { query, limit: 5 });
+  const notes = noteSearch.hits.map((h) => ({
+    id: h.note.id,
+    title: h.note.title,
+    type: h.note.type,
+    tldr: h.note.tldr,
+    updatedAt: h.note.updatedAt,
+    path: h.note.path,
+  }));
+
+  return {
+    query,
+    repoRoot: resolved.repoKey,
+    commitSha: resolved.commitSha,
+    ref: resolved.ref,
+    commits,
+    symbols: symRes.items,
+    notes,
+  };
 }

@@ -1,13 +1,13 @@
 import { z } from "zod";
 import {
-  blameFix,
-  findCodeCommits,
-  getCodeDependencies,
+  blameFixAtRef,
+  findCodeCommitsAtRef,
+  getCodeDependenciesAtRef,
   getCodeIndexStats,
   indexGitHubRepository,
   indexRepository,
   ingestRemoteFiles,
-  searchCodeSymbols,
+  searchCodeSymbolsAtRef,
   type CodeCommitRecord,
   type CodeSymbolRecord,
 } from "../../store/code-memory.js";
@@ -210,37 +210,56 @@ export function registerCodeToolPack(ctx: ToolPackContext): void {
             throw new Error(`vault_code(action="search_symbols") requires query or symbol.`);
           }
           const limit = args.limit ?? 15;
-          const matches = searchCodeSymbols(engine.vdb.db, {
+          const res = await searchCodeSymbolsAtRef(engine.vdb, {
             query: q,
             repoRoot: args.repo_root,
+            branch: args.branch,
+            commitSha: args.commit_sha,
             kind: args.kind,
             limit: limit + 1,
           });
-          const hits = matches.slice(0, limit);
-          const data = { count: hits.length, items: hits.map(symbolRef) };
+          const hits = res.items.slice(0, limit);
+          const refTag = `${res.commitSha ? ` | sha:${res.commitSha}` : ""}${res.ref ? ` | ref:${res.ref}` : ""}`;
+          const data = {
+            repoRoot: res.repoRoot,
+            commitSha: res.commitSha,
+            ...(res.ref ? { ref: res.ref } : {}),
+            count: hits.length,
+            items: hits.map(symbolRef),
+          };
           if (hits.length === 0) {
-            return reply(`SYMBOLS q="${q}" (0) — no matches. Run vault_code(action="index_repo") if not indexed.`, data);
+            const hint = res.ref ? "" : ' Run vault_code(action="index_repo") if not indexed.';
+            return reply(`SYMBOLS q="${q}" (0)${refTag} — no matches.${hint}`, data);
           }
           const lines = [
-            `SYMBOLS q="${q}" (${hits.length})${args.kind ? ` kind:${args.kind}` : ""}`,
+            `SYMBOLS q="${q}" (${hits.length})${args.kind ? ` kind:${args.kind}` : ""}${refTag}`,
             ...hits.map(
               (s, idx) =>
                 `${idx + 1}. ${s.kind} ${s.name} — ${s.relPath}:${s.startLine}-${s.endLine}\n   ${s.signature}`,
             ),
           ];
-          return reply(lines.join("\n"), data, matches.length > limit);
+          return reply(lines.join("\n"), data, res.items.length > limit);
         }
 
         if (args.action === "find_commits") {
           const limit = args.limit ?? 15;
-          const matches = findCodeCommits(engine.vdb.db, {
+          const res = await findCodeCommitsAtRef(engine.vdb, {
             query: args.query,
             file: args.file,
             repoRoot: args.repo_root,
+            branch: args.branch,
+            commitSha: args.commit_sha,
             limit: limit + 1,
           });
-          const commits = matches.slice(0, limit);
-          const data = { count: commits.length, items: commits.map(commitRef) };
+          const commits = res.items.slice(0, limit);
+          const refTag = `${res.commitSha ? ` | sha:${res.commitSha}` : ""}${res.ref ? ` | ref:${res.ref}` : ""}`;
+          const data = {
+            repoRoot: res.repoRoot,
+            commitSha: res.commitSha,
+            ...(res.ref ? { ref: res.ref } : {}),
+            count: commits.length,
+            items: commits.map(commitRef),
+          };
           const filterTag = [
             args.query ? `q="${args.query}"` : "",
             args.file ? `file="${args.file}"` : "",
@@ -248,16 +267,16 @@ export function registerCodeToolPack(ctx: ToolPackContext): void {
             .filter(Boolean)
             .join(" ");
           if (commits.length === 0) {
-            return reply(`COMMITS (0)${filterTag ? ` ${filterTag}` : ""} — no matches.`, data);
+            return reply(`COMMITS (0)${filterTag ? ` ${filterTag}` : ""}${refTag} — no matches.`, data);
           }
           const lines = [
-            `COMMITS (${commits.length})${filterTag ? ` ${filterTag}` : ""}`,
+            `COMMITS (${commits.length})${filterTag ? ` ${filterTag}` : ""}${refTag}`,
             ...commits.map(
               (c, idx) =>
                 `${idx + 1}. ${c.shortSha} ${c.committedAt.slice(0, 10)} (${c.author}) ${c.subject}\n   files: ${formatFileList(c.files)}`,
             ),
           ];
-          return reply(lines.join("\n"), data, matches.length > limit || commits.some((c) => c.files.length > 5));
+          return reply(lines.join("\n"), data, res.items.length > limit || commits.some((c) => c.files.length > 5));
         }
 
         if (args.action === "deps") {
@@ -265,12 +284,15 @@ export function registerCodeToolPack(ctx: ToolPackContext): void {
           if (!file) {
             throw new Error(`vault_code(action="deps") requires file.`);
           }
-          const res = getCodeDependencies(engine.vdb.db, {
+          const res = await getCodeDependenciesAtRef(engine.vdb, {
             file,
             repoRoot: args.repo_root,
+            branch: args.branch,
+            commitSha: args.commit_sha,
           });
+          const refTag = `${res.commitSha ? ` | sha:${res.commitSha}` : ""}${res.ref ? ` | ref:${res.ref}` : ""}`;
           const lines = [
-            `DEPS ${res.file} | imports:${res.imports.length} | imported_by:${res.importedBy.length}`,
+            `DEPS ${res.file}${refTag} | imports:${res.imports.length} | imported_by:${res.importedBy.length}`,
           ];
           if (res.imports.length > 0) {
             lines.push("IMPORTS:");
@@ -286,9 +308,14 @@ export function registerCodeToolPack(ctx: ToolPackContext): void {
           }
           const cap = 100;
           return reply(lines.join("\n"), {
-            file: res.file, repoRoot: res.repoRoot,
-            importCount: res.imports.length, importedByCount: res.importedBy.length,
-            imports: res.imports.slice(0, cap), importedBy: res.importedBy.slice(0, cap),
+            file: res.file,
+            repoRoot: res.repoRoot,
+            commitSha: res.commitSha,
+            ...(res.ref ? { ref: res.ref } : {}),
+            importCount: res.imports.length,
+            importedByCount: res.importedBy.length,
+            imports: res.imports.slice(0, cap),
+            importedBy: res.importedBy.slice(0, cap),
           }, res.imports.length > cap || res.importedBy.length > cap);
         }
 
@@ -297,13 +324,16 @@ export function registerCodeToolPack(ctx: ToolPackContext): void {
           if (!q) {
             throw new Error(`vault_code(action="blame_fix") requires query.`);
           }
-          const res = blameFix(engine.vdb.db, {
+          const res = await blameFixAtRef(engine.vdb, {
             query: q,
             repoRoot: args.repo_root,
+            branch: args.branch,
+            commitSha: args.commit_sha,
             limit: args.limit ?? 8,
           });
+          const refTag = `${res.commitSha ? ` | sha:${res.commitSha}` : ""}${res.ref ? ` | ref:${res.ref}` : ""}`;
           const lines = [
-            `BLAME_FIX q="${res.query}" | commits:${res.commits.length} | symbols:${res.symbols.length} | notes:${res.notes.length}`,
+            `BLAME_FIX q="${res.query}"${refTag} | commits:${res.commits.length} | symbols:${res.symbols.length} | notes:${res.notes.length}`,
           ];
           if (res.commits.length > 0) {
             lines.push("COMMITS:");
@@ -327,6 +357,8 @@ export function registerCodeToolPack(ctx: ToolPackContext): void {
           }
           return reply(lines.join("\n"), {
             repoRoot: res.repoRoot,
+            commitSha: res.commitSha,
+            ...(res.ref ? { ref: res.ref } : {}),
             commits: res.commits.map(commitRef),
             symbols: res.symbols.map(symbolRef),
             notes: res.notes.map(({ id, type, path, updatedAt }) => ({ id, type, path, updatedAt })),

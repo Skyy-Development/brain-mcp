@@ -117,6 +117,7 @@ export function registerVerifyToolPack(ctx: ToolPackContext): void {
             ...formatDowngraded(res.downgraded, limit),
           ];
           return verificationResult(lines, args.action, limit, res, {
+            project: args.project ?? null,
             notesChecked: res.notesChecked, factsChecked: res.factsChecked,
             verifiedCount: res.verifiedCount, staleCount: res.staleCount,
             driftedCount: res.driftedCount, contradictedCount: res.contradictedCount,
@@ -147,6 +148,7 @@ export function registerVerifyToolPack(ctx: ToolPackContext): void {
 
         if (args.action === "detect_contradictions") {
           const res = detectContradictions(engine.vdb, {
+            vaultRoot: engine.config.vaultRoot,
             project: args.project,
             record: true,
             autoDowngrade: Boolean(args.auto_downgrade),
@@ -156,11 +158,16 @@ export function registerVerifyToolPack(ctx: ToolPackContext): void {
             ...formatFindings(res.findings, limit),
             ...formatDowngraded(res.downgraded, limit),
           ];
-          return verificationResult(lines, args.action, limit, res);
+          return verificationResult(lines, args.action, limit, res, {
+            project: args.project ?? null,
+          });
         }
 
         if (args.action === "downgrade_stale") {
-          const existing = getVerificationSummary(engine.vdb.db, 1);
+          const existing = getVerificationSummary(engine.vdb.db, {
+            limit: 1,
+            project: args.project,
+          });
           const hasRecordedIssues =
             existing.staleCount + existing.driftedCount + existing.contradictedCount > 0;
           if (!hasRecordedIssues || args.repo_root || args.stale_days !== undefined) {
@@ -176,7 +183,10 @@ export function registerVerifyToolPack(ctx: ToolPackContext): void {
               ...formatDowngraded(res.downgraded, limit),
               ...formatFindings(res.findings, limit),
             ];
-            return verificationResult(lines, args.action, limit, res, { freshAudit: true });
+            return verificationResult(lines, args.action, limit, res, {
+              project: args.project ?? null,
+              freshAudit: true,
+            });
           }
 
           const dg = downgradeStaleKnowledge(engine.vdb, { project: args.project });
@@ -185,6 +195,7 @@ export function registerVerifyToolPack(ctx: ToolPackContext): void {
             ...formatDowngraded(dg.items, limit),
           ];
           return verificationResult(lines, args.action, limit, { findings: [], downgraded: dg.items }, {
+            project: args.project ?? null,
             freshAudit: false,
           });
         }
@@ -248,7 +259,10 @@ export function registerVerifyToolPack(ctx: ToolPackContext): void {
         }
 
         // action === "report"
-        const summary = getVerificationSummary(engine.vdb.db, limit);
+        const summary = getVerificationSummary(engine.vdb.db, {
+          limit,
+          project: args.project,
+        });
         const queueLimit = Math.min(limit, 10);
         const requests = collectRefreshRequests(engine.vdb.db, {
           project: args.project,
@@ -256,8 +270,9 @@ export function registerVerifyToolPack(ctx: ToolPackContext): void {
           limit: queueLimit + 1,
         });
         const queue = requests.slice(0, queueLimit);
+        const projTag = summary.project ? ` | proj:${summary.project}` : "";
         const lines = [
-          `VERIFY_REPORT | verified:${summary.verifiedCount} stale:${summary.staleCount} drifted:${summary.driftedCount} contradicted:${summary.contradictedCount} refresh_requested:${summary.refreshRequestedCount}`,
+          `VERIFY_REPORT${projTag} | verified:${summary.verifiedCount} stale:${summary.staleCount} drifted:${summary.driftedCount} contradicted:${summary.contradictedCount} refresh_requested:${summary.refreshRequestedCount}`,
         ];
         if (summary.recentIssues.length > 0) {
           lines.push("RECENT_ISSUES:");
@@ -271,14 +286,16 @@ export function registerVerifyToolPack(ctx: ToolPackContext): void {
             );
           }
         }
-        const { recentIssues, ...counts } = summary;
+        const { recentIssues, project: summaryProject, ...counts } = summary;
         const totalIssues = summary.staleCount + summary.driftedCount +
           summary.contradictedCount + summary.refreshRequestedCount;
         return {
           structuredContent: {
             truncated: recentIssues.length < totalIssues || requests.length > queueLimit,
             data: {
-              action: args.action, ...counts,
+              action: args.action,
+              project: summaryProject ?? null,
+              ...counts,
               recentIssues: recentIssues.map(findingRef),
               queue: queue.map(({ targetType, targetId, priority, detectedAt }) => ({
                 targetType, targetId, priority, detectedAt,

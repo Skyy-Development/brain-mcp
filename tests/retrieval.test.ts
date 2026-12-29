@@ -174,7 +174,7 @@ describe("Retrieval and output limits", () => {
       });
       expect(small.structuredContent).toMatchObject({ status: "partial", truncated: true });
       expect(estimateTokens((small.content as { text: string }[])[0]!.text)).toBeLessThanOrEqual(100);
-      expect(small.structuredContent?.items).toHaveLength(10);
+      expect((small.structuredContent as { items?: unknown[] })?.items).toHaveLength(10);
 
       const search = await client.callTool({
         name: "vault_search", arguments: { query: "version", exclude_ids: [older.id], mode: "fts" },
