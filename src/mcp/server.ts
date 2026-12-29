@@ -3,7 +3,7 @@ import { McpServer, ResourceTemplate } from "@modelcontextprotocol/sdk/server/mc
 import { z } from "zod";
 import { applySecretPolicy } from "../core/security.js";
 import { estimateTokens, truncateToTokenBudget } from "../core/tokens.js";
-import { errorInfo, noteSource, readNotes, type StopReason } from "./results.js";
+import { errorInfo, fitJsonToBudget, noteSource, readNotes, type StopReason } from "./results.js";
 import { DELIVERY_STAGES, NOTE_STATUSES, NOTE_TYPES } from "../core/types.js";
 import { checkRepoHeadChanged } from "../store/code-memory.js";
 import type { CrawlTrace } from "../store/crawler.js";
@@ -87,119 +87,6 @@ function toToolError(err: unknown) {
 function isJsonFormat(format?: "text" | "json"): boolean {
   const effective = format ?? (process.env.VAULT_DEFAULT_FORMAT?.trim().toLowerCase() === "json" ? "json" : "text");
   return effective === "json";
-}
-
-function fitJsonToBudget(payload: Record<string, unknown>, budget: number): string {
-  const syncBudget = (tok: number) => {
-    payload.tokensServed = tok;
-    const b = payload.budget as { requestedTokens?: number; servedTokens?: number; remainingTokens?: number } | undefined;
-    if (b && typeof b.requestedTokens === "number") {
-      b.servedTokens = tok;
-      b.remainingTokens = Math.max(0, b.requestedTokens - tok);
-    }
-  };
-
-  let raw = JSON.stringify(payload);
-  let tok = estimateTokens(raw);
-  if (tok <= budget) {
-    syncBudget(tok);
-    raw = JSON.stringify(payload);
-    if (estimateTokens(raw) <= budget) return raw;
-  }
-
-  // Reserve budget-width digits upfront so final syncBudget never pushes over budget
-  syncBudget(budget);
-  tok = estimateTokens(JSON.stringify(payload));
-
-  if (typeof payload.text === "string" && payload.text.length > 0 && tok > budget) {
-    const fullText = payload.text;
-    let lo = 0;
-    let hi = estimateTokens(fullText);
-    while (lo < hi) {
-      const mid = Math.ceil((lo + hi) / 2);
-      payload.text = truncateToTokenBudget(fullText, mid).text;
-      payload.truncated = true;
-      if (payload.stopReason === "complete") payload.stopReason = "token_budget_truncated";
-      if (estimateTokens(JSON.stringify(payload)) <= budget) lo = mid;
-      else hi = mid - 1;
-    }
-    const boundedText = lo > 0 ? truncateToTokenBudget(fullText, lo).text : "";
-    payload.text = boundedText;
-    payload.truncated = true;
-    if (payload.stopReason === "complete") payload.stopReason = "token_budget_truncated";
-    if (Array.isArray(payload.includedIds) && Array.isArray(payload.omittedIds)) {
-      const kept: string[] = [];
-      const omitted = [...(payload.omittedIds as string[])];
-      for (const id of payload.includedIds as string[]) {
-        if (boundedText.includes(`[${id}]`)) kept.push(id);
-        else if (!omitted.includes(id)) omitted.push(id);
-      }
-      payload.includedIds = kept;
-      payload.omittedIds = omitted;
-      if (omitted.length > 0) payload.stopReason = "token_budget_exhausted";
-    }
-    tok = estimateTokens(JSON.stringify(payload));
-  }
-
-  if (Array.isArray(payload.items) && tok > budget) {
-    const items = payload.items as Array<Record<string, unknown>>;
-    const omittedIds = Array.isArray(payload.omittedIds) ? [...(payload.omittedIds as string[])] : [];
-    const activeItems = items.filter((it) => it.status !== "omitted");
-    if (activeItems.length !== items.length) {
-      payload.items = activeItems;
-      tok = estimateTokens(JSON.stringify(payload));
-    }
-    for (let i = activeItems.length - 1; i >= 0 && tok > budget; i--) {
-      const item = activeItems[i]!;
-      const content = typeof item.content === "string" ? item.content : "";
-      if (content) {
-        const curTok = estimateTokens(content);
-        const target = curTok - (tok - budget) - 4;
-        if (target >= 24 || activeItems.length === 1) {
-          let lo = 0;
-          let hi = Math.max(0, Math.min(curTok, target + 8));
-          while (lo < hi) {
-            const mid = Math.ceil((lo + hi) / 2);
-            item.content = truncateToTokenBudget(content, mid).text;
-            if (estimateTokens(JSON.stringify(payload)) <= budget) lo = mid;
-            else hi = mid - 1;
-          }
-          item.content = lo > 0 ? truncateToTokenBudget(content, lo).text : "";
-          item.truncated = true;
-          item.tokensServed = estimateTokens(String(item.content));
-          if (item.stopReason === "complete") item.stopReason = "token_budget_truncated";
-          payload.truncated = true;
-          if (payload.stopReason === "complete") payload.stopReason = "token_budget_truncated";
-          tok = estimateTokens(JSON.stringify(payload));
-          if (tok <= budget) break;
-        }
-      }
-      if (activeItems.length > 1 && tok > budget) {
-        const [removed] = activeItems.splice(i, 1);
-        const reqId = typeof removed?.requestedId === "string" ? removed.requestedId : "";
-        if (reqId && !omittedIds.includes(reqId)) omittedIds.unshift(reqId);
-        payload.omittedIds = omittedIds;
-        payload.status = "partial";
-        payload.stopReason = "token_budget_exhausted";
-        payload.truncated = true;
-        tok = estimateTokens(JSON.stringify(payload));
-      }
-    }
-  }
-
-  if (Array.isArray(payload.hits) && tok > budget) {
-    const hits = payload.hits as Array<Record<string, unknown>>;
-    while (hits.length > 0 && tok > budget) {
-      hits.pop();
-      payload.truncated = true;
-      payload.hasMore = true;
-      payload.stopReason = "token_budget_truncated";
-      tok = estimateTokens(JSON.stringify(payload));
-    }
-  }
-
-  syncBudget(tok);
-  return JSON.stringify(payload);
 }
 
 const REFRESH_PING_COOLDOWN_MS = 30_000;
@@ -319,7 +206,9 @@ export function createVaultMcpServer(
   }
 
   function maybeAttachRefreshRequest(action: string, res: ToolTextResult, project?: string): ToolTextResult {
-    if (res.isError || action === "vault_verify") return res;
+    // Graph/crawl can infer a scope from the seed (including global/null).
+    // Unrelated refresh hints must not escape that boundary or the crawl cap.
+    if (res.isError || action === "vault_verify" || action === "vault_graph" || action === "vault_crawl") return res;
     const textIdx = res.content.findIndex((c) => c.type === "text");
     const text = textIdx >= 0 ? (res.content[textIdx] as { type: "text"; text: string }).text : "";
     const trimmed = text.trim();
@@ -460,7 +349,9 @@ export function createVaultMcpServer(
       const errRes: ToolTextResult = jsonOnly
         ? {
             isError: true,
-            content: [{ type: "text", text: JSON.stringify(errStructured) }],
+            content: [{ type: "text", text: budget !== undefined
+              ? fitJsonToBudget(errStructured, budget)
+              : JSON.stringify(errStructured) }],
             structuredContent: errStructured,
           }
         : {
@@ -538,6 +429,7 @@ export function createVaultMcpServer(
             stopReason: res.stopReason,
             includedIds: res.includedIds,
             omittedIds: res.omittedIds,
+            ...(res.checkpoint ? { checkpoint: res.checkpoint } : {}),
             budget: {
               requestedTokens: res.budgetTokens,
               servedTokens: res.tokensServed,
@@ -600,17 +492,19 @@ export function createVaultMcpServer(
           excludeIds: args.exclude_ids,
           learn: args.learn,
         });
+        const displayedIds = new Set(res.displayedHitIds);
+        const displayedSnippets = new Set(res.displayedSnippetIds);
         const hits = res.hits
-          .filter(({ note }) => res.text.includes(`[${note.id}]`))
+          .filter(({ note }) => displayedIds.has(note.id))
           .map(({ note, matchSource, score, snippet }) => ({
-            ...noteSource(note), title: note.title, score,
+            ...noteSource(note), title: note.title, type: note.type, status: note.status, score,
             matchSource: matchSource ?? (res.retrieval.mode === "tags" ? "tags" : "fts"),
-            ...(args.depth !== "index" && res.text.includes(snippet) ? { snippet } : {}),
+            ...(args.depth !== "index" && displayedSnippets.has(note.id) ? { snippet } : {}),
           }));
         const stopReason: StopReason = !res.totalMatched
           ? "no_match"
           : res.truncated
-            ? "token_budget_truncated"
+            ? hits.length === 0 ? "token_budget_exhausted" : "token_budget_truncated"
             : hits.length < res.totalMatched
               ? "limit_reached"
               : "complete";
@@ -836,6 +730,7 @@ export function createVaultMcpServer(
         hops: z.number().int().min(1).max(2).optional(),
         direction: z.enum(["both", "in", "out"]).optional(),
         max_nodes: z.number().int().min(1).max(60).optional(),
+        max_edges_visited: z.number().int().min(1).max(2000).optional(),
         allow_cross_project: z.boolean().optional(),
         format: formatSchema,
       },
@@ -854,12 +749,16 @@ export function createVaultMcpServer(
           hops: args.hops === 2 ? 2 : 1,
           direction: args.direction,
           maxNodes: args.max_nodes,
+          maxEdgesVisited: args.max_edges_visited,
           allowCrossProject: args.allow_cross_project,
         });
         return {
           content: [{ type: "text", text: formatGraphCompact(g) }],
           structuredContent: {
             status: g.nodes.length ? "ok" : "no_match",
+            truncated: g.truncated,
+            stopReason: g.stopReason,
+            stopReasons: g.stopReasons,
             data: { ...g, nodes: g.nodes.map((n) => ({ ...noteSource(n), title: n.title, type: n.type, status: n.status })) },
           },
         };

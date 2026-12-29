@@ -3,7 +3,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { resolveVaultRoot } from "../core/config.js";
 import { startHttpMcpServer } from "../mcp/http.js";
-import { backupVaultDatabase } from "../store/backup.js";
+import { backupVaultBundle, backupVaultDatabase, restoreVaultBundle } from "../store/backup.js";
 import { VaultEngine } from "../store/engine.js";
 import {
   renderCliBanner,
@@ -53,6 +53,8 @@ function printHelp(): void {
       "  compact   [--days 14] [--apply]           Roll up old checkpoints (dry-run unless --apply)",
       "  reindex   [--full]                        Sync/rebuild SQLite FTS5 index from Markdown",
       "  backup    <file.db> [--root <dir>]        Save SQLite to a new file, including committed WAL data",
+      "  backup    <newDir> --full --offline       Save verified vault + database; stop all writers first",
+      "  restore   <bundleDir> --root <newDir>     Restore verified bundle into a fresh vault (never overwrite)",
       "  bench     [--notes 500]                   Run live latency & token-savings benchmark suite",
       "  install   [--http] [--url <https://...>]  Wire ai-brain-vault + vault-memory skill into Antigravity",
       "  config    [--root <dir>]                  Print Antigravity / Claude / Cursor MCP JSON configs",
@@ -71,13 +73,32 @@ async function main() {
   }
 
   if (command === "backup") {
-    if (rest.length !== 1 || !rest[0] || flags.root === true || Object.keys(flags).some((key) => key !== "root")) {
-      throw new Error("Usage: vault backup <file.db> [--root <dir>]");
+    if (rest.length !== 1 || !rest[0] || flags.root === true ||
+      Object.keys(flags).some((key) => !["root", "full", "offline"].includes(key))) {
+      throw new Error("Usage: vault backup <file.db> [--root <dir>] OR vault backup <newDir> --full --offline [--root <dir>]");
+    }
+    if (flags.full !== undefined || flags.offline !== undefined) {
+      if (flags.full !== true || flags.offline !== true) {
+        throw new Error("Full vault backup requires --full --offline flags. Stop all services, agents and external editors first.");
+      }
+      const saved = await backupVaultBundle(resolveVaultRoot(explicitRoot), rest[0]);
+      process.stdout.write(`[OK] Saved verified full vault bundle to ${saved.path} (${saved.fileCount} files, ${saved.sizeBytes} bytes).\n`);
+      return;
     }
     const saved = await backupVaultDatabase(resolveVaultRoot(explicitRoot), rest[0]);
     process.stdout.write(
       `[OK] Saved SQLite backup to ${saved.path} (${saved.sizeBytes} bytes). Save matching vault files separately.\n`,
     );
+    return;
+  }
+
+  if (command === "restore") {
+    if (rest.length !== 1 || !rest[0] || !explicitRoot?.trim() ||
+      Object.keys(flags).some((key) => key !== "root")) {
+      throw new Error("Usage: vault restore <bundleDir> --root <newDir> (destination must not exist)");
+    }
+    const restored = await restoreVaultBundle(rest[0], explicitRoot);
+    process.stdout.write(`[OK] Restored verified vault to ${restored.path} (${restored.fileCount} files, ${restored.sizeBytes} bytes). Review it before switching services.\n`);
     return;
   }
 

@@ -37,6 +37,7 @@ import type {
   TelemetrySummary,
   VaultConfig,
 } from "../core/types.js";
+import { hasIncompleteVaultRestore } from "./backup.js";
 import { VaultDatabase } from "./db.js";
 import {
   CognitiveTracker,
@@ -112,6 +113,7 @@ export interface BriefResult {
   includedIds: string[];
   omittedIds: string[];
   includedFacts: FactRecord[];
+  checkpoint?: { id: string; rev: number; commitSha?: string };
   tokensServed: number;
   budgetTokens: number;
   baselineTokens: number;
@@ -119,8 +121,53 @@ export interface BriefResult {
   stopReason: "complete" | "token_budget_exhausted" | "token_budget_truncated" | "no_match";
 }
 
+interface SearchDisplayMarker {
+  id: string;
+  rankLine: number;
+  rankPrefix: string;
+  snippetLine?: number;
+  snippetText?: string;
+}
+
+/** Count only the rank entries actually displayed, not IDs mentioned inside
+ * other snippets. Keep the library's full ranked hit list for callers while
+ * exposing an exact displayed subset to the budgeted MCP response.
+ */
+function boundSearchDisplay(lines: string[], markers: SearchDisplayMarker[], maxTokens: number) {
+  const starts: number[] = [];
+  let pos = 0;
+  for (const line of lines) {
+    starts.push(pos);
+    pos += line.length + 1;
+  }
+  const bounded = truncateToTokenBudget(lines.join("\n"), maxTokens, "narrow query or lower limit");
+  const displayedHitIds: string[] = [];
+  const displayedSnippetIds: string[] = [];
+  for (const marker of markers) {
+    if (!bounded.text.startsWith(marker.rankPrefix, starts[marker.rankLine])) continue;
+    displayedHitIds.push(marker.id);
+    if (marker.snippetLine !== undefined && marker.snippetText &&
+      bounded.text.startsWith(marker.snippetText, starts[marker.snippetLine])) {
+      displayedSnippetIds.push(marker.id);
+    }
+  }
+  // The numerator can only decrease, so this cannot increase the token cost
+  // under the calibrated estimator. No extra truncation of the final result.
+  const text = bounded.text.replace(/^(NO_MATCH \| )?HITS \d+\/(\d+)/, (_m, noMatch, total) =>
+    `${noMatch ?? ""}HITS ${displayedHitIds.length}/${total}`);
+  return {
+    ...bounded,
+    text,
+    keptTokens: estimateTokens(text),
+    displayedHitIds,
+    displayedSnippetIds,
+  };
+}
+
 export interface ReadResult {
-  status: "ok" | "not_modified";
+  status: "ok" | "not_modified" | "not_found" | "partial";
+  missingSections?: string[];
+  notFoundReason?: "SECTION_NOT_FOUND" | "LINE_RANGE_NOT_FOUND";
   requestedRev?: number;
   revisionMismatch?: boolean;
   note: NoteRecord;
@@ -171,6 +218,9 @@ export class VaultEngine {
 
   constructor(explicitVaultRoot?: string) {
     this.config = loadVaultConfig(explicitVaultRoot);
+    if (hasIncompleteVaultRestore(this.config.vaultRoot)) {
+      throw new Error("Incomplete vault restore. Restore a verified backup into a fresh directory before initializing.");
+    }
     fs.mkdirSync(this.config.vaultRoot, { recursive: true });
     fs.mkdirSync(this.config.stateDir, { recursive: true });
     this.vdb = new VaultDatabase(this.config.dbPath);
@@ -426,9 +476,14 @@ export class VaultEngine {
       shortened ||= summary.truncated;
       return summary.text.replace(/\n/g, " ");
     };
+    // Carry the checkpoint identity separately from rendered prose so the MCP
+    // JSON budgeter can retain it even when low-priority context is omitted.
+    let checkpointRef: BriefResult["checkpoint"];
     if (checkpoint) {
-      const sha = [checkpoint.title, checkpoint.tldr, checkpoint.summary]
-        .join(" ").match(/\b[\da-f]{7,40}\b/i)?.[0];
+      const checkpointText = [checkpoint.title, checkpoint.tldr, checkpoint.summary].join(" ");
+      const sha = checkpointText.match(/\blast_reviewed_main:\s*([\da-f]{7,40})\b/i)?.[1]
+        ?? checkpointText.match(/\b[\da-f]{7,40}\b/i)?.[0];
+      checkpointRef = { id: checkpoint.id, rev: checkpoint.rev, ...(sha ? { commitSha: sha } : {}) };
       const ref = sha ? ` @${sha.slice(0, 12)}` : "";
       const summary = `${checkpoint.title} — ${checkpoint.tldr}`;
       lines.push(`CHECKPOINT [${checkpoint.id}]${ref} rev:${checkpoint.rev} ${compact(summary, Math.max(15, Math.floor(budget / 6)))}`);
@@ -530,6 +585,7 @@ export class VaultEngine {
       includedIds,
       omittedIds,
       includedFacts: fallbackFacts.filter((f) => bounded.text.includes(`[${f.id}]`)),
+      ...(checkpointRef ? { checkpoint: checkpointRef } : {}),
       tokensServed: bounded.keptTokens,
       budgetTokens: budget,
       baselineTokens,
@@ -574,28 +630,34 @@ export class VaultEngine {
         : `HITS ${res.hits.length}/${res.totalMatched}${headerScope ? ` | ${headerScope}` : ""}`,
     ];
 
+    const displayMarkers: SearchDisplayMarker[] = [];
     if (res.hits.length === 0) {
       lines.push("No matching notes. Try broader terms, mode=\"tags\", or include_archived=true.");
     } else {
       res.hits.forEach((hit, idx) => {
         const n = hit.note;
         const tags = n.tags.length > 0 ? ` [${n.tags.slice(0, 4).join(",")}]` : "";
+        const rankPrefix = `${idx + 1}. [${n.id}]`;
+        const marker: SearchDisplayMarker = { id: n.id, rankLine: lines.length, rankPrefix };
+        displayMarkers.push(marker);
         lines.push(
-          `${idx + 1}. [${n.id}] ${n.title} (${n.type}|${n.status}|~${n.tokenCount}t|rev:${n.rev}|s:${hit.score})${tags}`,
+          `${rankPrefix} ${n.title} (${n.type}|${n.status}|~${n.tokenCount}t|rev:${n.rev}|s:${hit.score})${tags}`,
         );
+        if (depth === "snippets" && hit.snippet && hit.snippet === n.tldr) {
+          marker.snippetLine = lines.length;
+          marker.snippetText = `   tldr: ${n.tldr}`;
+        }
         lines.push(`   tldr: ${n.tldr}`);
         if (depth === "snippets" && hit.snippet && hit.snippet !== n.tldr) {
-          lines.push(`   hit: ${hit.snippet}`);
+          marker.snippetLine = lines.length;
+          marker.snippetText = `   hit: ${hit.snippet}`;
+          lines.push(marker.snippetText);
         }
       });
       lines.push(`NEXT: vault_read(id, level="summary") or vault_read(id, level="section", sections=["..."])`);
     }
 
-    const bounded = truncateToTokenBudget(
-      lines.join("\n"),
-      maxTokens,
-      "narrow query or lower limit",
-    );
+    const bounded = boundSearchDisplay(lines, displayMarkers, maxTokens);
 
     recordTelemetry(this.vdb.db, {
       tool: "vault_search",
@@ -607,6 +669,8 @@ export class VaultEngine {
 
     return {
       text: bounded.text,
+      displayedHitIds: bounded.displayedHitIds,
+      displayedSnippetIds: bounded.displayedSnippetIds,
       hits: res.hits,
       retrieval: { mode: opts.mode ?? "fts", vectors: false, graph: false },
       totalMatched: res.totalMatched,
@@ -868,25 +932,35 @@ export class VaultEngine {
         : `HITS ${ranked.length}/${fused.size} | mode:${mode}${normProject ? ` proj:${normProject}` : ""}`,
     ];
 
+    const displayMarkers: SearchDisplayMarker[] = [];
     if (ranked.length === 0) {
       lines.push("No matching notes. Try broader terms or include_archived=true.");
     } else {
       ranked.forEach((hit, idx) => {
         const n = hit.note;
         const tags = n.tags.length > 0 ? ` [${n.tags.slice(0, 4).join(",")}]` : "";
+        const rankPrefix = `${idx + 1}. [${n.id}]`;
+        const marker: SearchDisplayMarker = { id: n.id, rankLine: lines.length, rankPrefix };
+        displayMarkers.push(marker);
         lines.push(
-          `${idx + 1}. [${n.id}] ${n.title} (${n.type}|~${n.tokenCount}t|rev:${n.rev}|${hit.matchSource}:${hit.score})${tags}`,
+          `${rankPrefix} ${n.title} (${n.type}|${n.status}|~${n.tokenCount}t|rev:${n.rev}|${hit.matchSource}:${hit.score})${tags}`,
         );
+        if (depth === "snippets" && hit.snippet && hit.snippet === n.tldr) {
+          marker.snippetLine = lines.length;
+          marker.snippetText = `   tldr: ${n.tldr}`;
+        }
         lines.push(`   tldr: ${n.tldr}`);
         if (depth === "snippets" && hit.snippet && hit.snippet !== n.tldr) {
-          lines.push(`   hit: ${hit.snippet}`);
+          marker.snippetLine = lines.length;
+          marker.snippetText = `   hit: ${hit.snippet}`;
+          lines.push(marker.snippetText);
         }
       });
       lines.push(`NEXT: vault_read(id, level="summary") or vault_read(ids=[...], level="summary")`);
     }
 
     if (mode === "hybrid" && !useVectors) lines[0] += " | vectors:disabled";
-    const bounded = truncateToTokenBudget(lines.join("\n"), maxTokens, "narrow query or lower limit");
+    const bounded = boundSearchDisplay(lines, displayMarkers, maxTokens);
     recordTelemetry(this.vdb.db, {
       tool: "vault_search",
       agent: opts.agent,
@@ -897,6 +971,8 @@ export class VaultEngine {
 
     return {
       text: bounded.text,
+      displayedHitIds: bounded.displayedHitIds,
+      displayedSnippetIds: bounded.displayedSnippetIds,
       hits: ranked,
       retrieval: { mode, vectors: useVectors, model: useVectors ? this.config.embeddingModel : null, graph: mode === "hybrid" },
       totalMatched: fused.size,
@@ -928,6 +1004,7 @@ export class VaultEngine {
       excludeIds: opts.excludeIds,
       limit: 5,
       agent: opts.agent,
+      learn: opts.learn,
     });
     const base = this.brief(opts);
     const missingFromBase = hybridRes.hits.filter((h) => !base.includedIds.includes(h.note.id));
@@ -1028,7 +1105,9 @@ export class VaultEngine {
     const maxTokens = opts.maxTokens ?? this.config.defaultReadTokens;
 
     // 304 Delta cache short-circuit
-    if (opts.ifChangedSinceRev !== undefined && opts.ifChangedSinceRev === note.rev) {
+    const sameRev = opts.ifChangedSinceRev !== undefined && opts.ifChangedSinceRev === note.rev;
+    const hasSelector = level === "section" && (!!opts.lineRange || !!opts.sections?.length);
+    const unchanged = (): ReadResult => {
       const msg = `304 UNCHANGED [${note.id}] rev:${note.rev}`;
       const bounded = truncateToTokenBudget(msg, maxTokens);
       const served = bounded.keptTokens;
@@ -1053,7 +1132,8 @@ export class VaultEngine {
         baselineTokens: note.tokenCount,
         truncated: bounded.truncated,
       };
-    }
+    };
+    if (sameRev && !hasSelector) return unchanged();
     const revMismatch = opts.ifChangedSinceRev !== undefined && opts.ifChangedSinceRev > note.rev;
 
     const secRecords = getNoteSections(this.vdb.db, note.id);
@@ -1073,6 +1153,9 @@ export class VaultEngine {
     const tagsLine = note.tags.length > 0 ? `tags: ${note.tags.join(", ")}` : "";
 
     let assembled = "";
+    let status: ReadResult["status"] = "ok";
+    let missingSections: string[] | undefined;
+    let notFoundReason: ReadResult["notFoundReason"];
     if (level === "meta") {
       assembled = [
         header,
@@ -1134,31 +1217,40 @@ export class VaultEngine {
           const allLines = parsed.rawContent.split("\n");
           const s = Math.max(1, startL);
           const e = Math.min(allLines.length, endL);
-          blocks.push(`LINES ${s}-${e}:`);
-          blocks.push(allLines.slice(s - 1, e).join("\n"));
+          if (s > e) {
+            status = "not_found";
+            notFoundReason = "LINE_RANGE_NOT_FOUND";
+            blocks.push(`No lines matched [${startL}-${endL}]. Available: 1-${allLines.length}.`);
+          } else {
+            blocks.push(`LINES ${s}-${e}:`);
+            blocks.push(allLines.slice(s - 1, e).join("\n"));
+          }
         } else if (opts.sections && opts.sections.length > 0) {
           const wanted = opts.sections.map((s) =>
             s.replace(/^#{1,6}\s+/, "").trim().toLowerCase(),
           );
-          const matched = parsed.sections.filter((sec) =>
-            wanted.some(
-              (w) =>
-                sec.heading.toLowerCase() === w ||
-                sec.headingPath.toLowerCase() === w ||
-                sec.heading.toLowerCase().includes(w),
-            ),
+          const matches = (sec: (typeof parsed.sections)[number], w: string) => !!w && (
+            sec.heading.toLowerCase() === w ||
+            sec.headingPath.toLowerCase() === w ||
+            sec.heading.toLowerCase().includes(w)
           );
-          if (matched.length === 0) {
+          const matched = parsed.sections.filter((sec) => wanted.some((w) => matches(sec, w)));
+          const missing = opts.sections.filter((_, i) => !parsed.sections.some((sec) => matches(sec, wanted[i]!)));
+          if (missing.length > 0) {
+            missingSections = missing;
+            status = matched.length > 0 ? "partial" : "not_found";
+            notFoundReason = "SECTION_NOT_FOUND";
+          }
+          for (const sec of matched) {
             blocks.push(
-              `No sections matched [${opts.sections.join(", ")}]. Available: ${parsed.sections.map((s) => s.heading).join(", ")}`,
+              `\n--- ${sec.headingPath} (L${sec.startLine}-${sec.endLine}, ~${sec.tokenCount}t) ---`,
             );
-          } else {
-            for (const sec of matched) {
-              blocks.push(
-                `\n--- ${sec.headingPath} (L${sec.startLine}-${sec.endLine}, ~${sec.tokenCount}t) ---`,
-              );
-              blocks.push(sec.body);
-            }
+            blocks.push(sec.body);
+          }
+          if (missing.length > 0) {
+            blocks.push(
+              `No sections matched [${missing.join(", ")}]. Available: ${parsed.sections.map((s) => s.heading).join(", ")}`,
+            );
           }
         } else {
           // Default L2 when no specific section given: first 2 sections
@@ -1172,6 +1264,8 @@ export class VaultEngine {
         assembled = `${header}\n${tagsLine ? `${tagsLine}\n` : ""}\n${parsed.body}`;
       }
     }
+
+    if (sameRev && status === "ok") return unchanged();
 
     if (revMismatch) {
       assembled = `REV_MISMATCH [${note.id}] requested_rev:${opts.ifChangedSinceRev} > actual_rev:${note.rev}\n${assembled}`;
@@ -1191,7 +1285,7 @@ export class VaultEngine {
       latencyMs: performance.now() - start,
     });
 
-    if (opts.learn !== false && opts.agent !== "web-ui") {
+    if (status !== "not_found" && opts.learn !== false && opts.agent !== "web-ui") {
       this.cognition.recordActivation(
         this.vdb,
         [note.id],
@@ -1201,7 +1295,9 @@ export class VaultEngine {
     }
 
     return {
-      status: "ok",
+      status,
+      ...(missingSections ? { missingSections } : {}),
+      ...(notFoundReason ? { notFoundReason } : {}),
       ...(opts.ifChangedSinceRev !== undefined ? { requestedRev: opts.ifChangedSinceRev } : {}),
       ...(revMismatch ? { revisionMismatch: true } : {}),
       note,

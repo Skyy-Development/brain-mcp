@@ -19,7 +19,7 @@ rev: 1
 ## Executive Summary
 - Zero native C++ / node-gyp compile steps on Windows by using Node 26 built-in node:sqlite.
 - SQLite WAL + busy_timeout=5000 + BEGIN IMMEDIATE safely handles 10+ concurrent agents.
-- Deleting .vault/index.db is lossless; `vault reindex --full` reconstructs it in milliseconds.
+- Original v1 treated the index as reconstructible. Current SQLite stores authoritative facts, tasks, collaboration state, workbench metadata, and other non-Markdown records. Never delete `.vault/index.db`; use a verified full-vault backup and restore, and rebuild only derived indexes.
 
 ## Context & Trade-offs
 Database-only vaults break Git diffability and human inspection. File-only vaults force O(N) full-file scans.

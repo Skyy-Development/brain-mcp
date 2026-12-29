@@ -862,6 +862,9 @@ export async function resolveGitHubRefSha(
     );
   }
 
+  if (FULL_SHA_RE.test(targetRef) && targetRef.toLowerCase() !== commitSha) {
+    throw new Error(`GitHub resolved a different commit for exact SHA "${targetRef}" in ${repoLabel}: ${commitSha}.`);
+  }
   return { commitSha, ref: targetRef };
 }
 
@@ -942,7 +945,7 @@ export async function fetchGitHubFileContent(
 export async function fetchGitHubRepoTree(
   parsed: ParsedGitHubRepo,
   opts?: { ref?: string; prefix?: string; limit?: number; token?: string; apiBase?: string },
-): Promise<{ ref: string; commitSha: string; paths: string[]; truncated: boolean }> {
+): Promise<{ ref: string; commitSha: string; paths: string[]; total: number; truncated: boolean }> {
   const { token, apiBase } = getGitHubConfig(opts);
   const repoLabel = `${parsed.owner}/${parsed.repo}`;
   const { ref, commitSha } = await resolveGitHubRefSha(parsed, opts?.ref, opts);
@@ -960,15 +963,13 @@ export async function fetchGitHubRepoTree(
   const prefix = (opts?.prefix ?? "").trim().replace(/\\/g, "/").replace(/^(?:\.\/|\/)+/, "");
   const limit = Math.max(1, Math.min(500, opts?.limit ?? 200));
   const paths: string[] = [];
-  let hitLimit = false;
+  let total = 0;
   for (const item of tree.tree ?? []) {
     if (item.type !== "blob" || !item.path) continue;
     if (prefix && !item.path.startsWith(prefix)) continue;
-    if (paths.length >= limit) {
-      hitLimit = true;
-      break;
-    }
-    paths.push(item.path);
+    total++;
+    if (paths.length < limit) paths.push(item.path);
   }
-  return { ref, commitSha, paths, truncated: Boolean(tree.truncated) || hitLimit };
+  // With a truncated provider response, total is an observed lower bound.
+  return { ref, commitSha, paths, total, truncated: Boolean(tree.truncated) || total > limit };
 }

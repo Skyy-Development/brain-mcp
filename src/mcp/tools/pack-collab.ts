@@ -38,6 +38,11 @@ function formatConflictLines(conflicts: ClaimConflict[]): string[] {
   );
 }
 
+function commonClaimRev(claims: WorkClaimRecord[]): number | null {
+  const first = claims[0]?.rev;
+  return first !== undefined && claims.every((claim) => claim.rev === first) ? first : null;
+}
+
 function formatClaimLine(c: WorkClaimRecord, includeAgent: boolean): string {
   return [
     `- [${c.id}]`,
@@ -105,13 +110,13 @@ function collabMetadata(payload: CollabJsonPayload) {
 }
 
 export function registerCollabToolPack(ctx: ToolPackContext): void {
-  const { server, engine, mutating, runLogged } = ctx;
+  const { server, engine, mutating, authIdentity, runLogged } = ctx;
 
   server.registerTool(
     "vault_collab",
     {
       description:
-        "Multi-agent coordination: atomic multi-file leases (claim/release/renew/claims/check_conflict) and commit-pinned handoffs (handoff/accept_handoff/handoffs) with revision checks and optional JSON output.",
+        "Multi-agent coordination: atomic multi-file leases (claim/release/renew/claims/check_conflict) and commit-pinned handoffs. Claim retries extend one existing lease and return its active members; use expected_revs when revisions differ. Lease mutations are principal-bound; shared API-key agents are logical labels. Optional JSON output.",
       inputSchema: {
         action: z.enum([
           "claim",
@@ -129,7 +134,8 @@ export function registerCollabToolPack(ctx: ToolPackContext): void {
         project: z.string().optional(),
         repo_root: z.string().optional(),
         commit_sha: z.string().optional(),
-        expected_rev: z.number().int().min(1).optional(),
+        expected_rev: z.number().int().min(1).optional().describe("Expected revision of every affected claim, or the handoff revision when accepting."),
+        expected_revs: z.array(z.object({ id: z.string().min(1), rev: z.number().int().min(1) })).max(300).optional().describe("Exact per-claim revisions for a heterogeneous lease; mutually exclusive with expected_rev."),
         scope_kind: z.enum(["file", "symbol", "task", "module"]).optional(),
         resource: z.string().optional(),
         resources: z.array(z.string()).max(30).optional(),
@@ -180,6 +186,11 @@ export function registerCollabToolPack(ctx: ToolPackContext): void {
       };
 
       return runLogged("vault_collab", detail, () => {
+        const isMutation = ["claim", "release", "renew", "handoff", "accept_handoff"].includes(args.action);
+        if (isMutation && !authIdentity) throw new Error("Collaboration mutations require an authenticated MCP caller.");
+        if (args.expected_revs && args.action === "accept_handoff") {
+          throw new Error("accept_handoff uses expected_rev for the handoff revision, not expected_revs.");
+        }
         if (args.action === "claim") {
           if (!args.agent_id?.trim()) {
             throw new Error('vault_collab(action="claim") requires agent_id.');
@@ -198,6 +209,8 @@ export function registerCollabToolPack(ctx: ToolPackContext): void {
             commitSha: args.commit_sha,
             leaseId: args.lease_id,
             expectedRev: args.expected_rev,
+            expectedRevs: args.expected_revs,
+            authIdentity: authIdentity ?? undefined,
             scopeKind: args.scope_kind,
             resources,
             intent: args.intent,
@@ -210,7 +223,7 @@ export function registerCollabToolPack(ctx: ToolPackContext): void {
           const payload = {
             ok: res.ok,
             lease_id: res.leaseId,
-            rev: firstClaim ? firstClaim.rev : null,
+            rev: commonClaimRev(res.claims),
             commit_sha: firstClaim ? firstClaim.commitSha : null,
             claims: res.claims,
             conflicts: res.conflicts,
@@ -228,7 +241,7 @@ export function registerCollabToolPack(ctx: ToolPackContext): void {
           const head = [
             `CLAIMED ${res.claims.length} resource(s) for agent:${args.agent_id.trim()}`,
             res.leaseId ? `lease_id=${res.leaseId}` : "",
-            firstClaim ? `rev=${firstClaim.rev}` : "",
+            payload.rev !== null ? `rev=${payload.rev}` : "revisions=per-claim",
             firstClaim?.commitSha ? `commit_sha=${firstClaim.commitSha}` : "",
           ]
             .filter(Boolean)
@@ -251,6 +264,8 @@ export function registerCollabToolPack(ctx: ToolPackContext): void {
             project: args.project,
             repoRoot: args.repo_root,
             expectedRev: args.expected_rev,
+            expectedRevs: args.expected_revs,
+            authIdentity: authIdentity ?? undefined,
           });
 
           const primaryLease = args.lease_id?.trim() || res.leaseIds[0] || null;
@@ -278,13 +293,15 @@ export function registerCollabToolPack(ctx: ToolPackContext): void {
             leaseId: args.lease_id,
             agentId: args.agent_id,
             expectedRev: args.expected_rev,
+            expectedRevs: args.expected_revs,
+            authIdentity: authIdentity ?? undefined,
             ttlMinutes: args.ttl_minutes,
           });
           syncCollabMarkdown(engine.vdb.db, engine.config.vaultRoot);
 
           const payload = {
             lease_id: res.leaseId,
-            rev: res.rev,
+            rev: commonClaimRev(res.claims),
             commit_sha: res.commitSha,
             claims: res.claims,
           };
@@ -307,7 +324,7 @@ export function registerCollabToolPack(ctx: ToolPackContext): void {
           const head = [
             `RENEWED ${res.claims.length} claim(s)`,
             res.leaseId ? `lease_id=${res.leaseId}` : "",
-            `rev=${res.rev}`,
+            payload.rev !== null ? `rev=${payload.rev}` : "revisions=per-claim",
             res.commitSha ? `commit_sha=${res.commitSha}` : "",
             `agent:${res.agentId}`,
           ]
@@ -349,6 +366,7 @@ export function registerCollabToolPack(ctx: ToolPackContext): void {
           }
           const res = checkConflicts(engine.vdb.db, {
             agentId: args.agent_id ?? "",
+            authIdentity: authIdentity ?? undefined,
             project: args.project,
             repoRoot: args.repo_root,
             scopeKind: args.scope_kind,
@@ -390,6 +408,9 @@ export function registerCollabToolPack(ctx: ToolPackContext): void {
             blockers: args.blockers,
             releaseClaims: args.release_claims,
             leaseId: args.lease_id,
+            authIdentity: authIdentity ?? undefined,
+            expectedRev: args.expected_rev,
+            expectedRevs: args.expected_revs,
             secretPolicy: engine.config.secretPolicy,
           });
           const h = res.handoff;
@@ -437,6 +458,7 @@ export function registerCollabToolPack(ctx: ToolPackContext): void {
           const res = acceptHandoff(engine.vdb, engine.config.vaultRoot, {
             id: args.id,
             agentId: args.agent_id,
+            authIdentity: authIdentity ?? undefined,
             expectedRev: args.expected_rev,
             expectedCommitSha: args.commit_sha,
             claimFiles: args.claim_files,

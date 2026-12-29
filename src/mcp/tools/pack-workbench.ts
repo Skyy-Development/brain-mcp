@@ -125,7 +125,7 @@ export function registerWorkbenchToolPack(ctx: ToolPackContext): void {
             limit: args.limit ?? 120,
           });
           const lines = [
-            `REPO_FILES ${res.repoRoot} | source:${res.source} | sha:${res.commitSha ?? "unknown"}${res.ref ? ` | ref:${res.ref}` : ""} | shown:${res.files.length}/${res.total}${res.truncated ? " (truncated)" : ""}`,
+            `REPO_FILES ${res.repoRoot} | source:${res.source} | sha:${res.commitSha ?? "unknown"}${res.ref ? ` | ref:${res.ref}` : ""} | coverage:${res.coverage} | shown:${res.files.length}/${res.total}${res.truncated ? " (truncated)" : ""}`,
             ...res.files.map(
               (f) => `- ${f.path} (${f.language}${f.lineCount ? `, ${f.lineCount}L` : ""}${f.hasContent ? ", cached" : ""})`,
             ),
@@ -174,6 +174,7 @@ export function registerWorkbenchToolPack(ctx: ToolPackContext): void {
             commitSha: res.commitSha,
             ...(res.ref ? { ref: res.ref } : {}),
             source: res.source,
+            coverage: res.coverage,
             count: hits.length,
             items: hits,
           };
@@ -186,15 +187,15 @@ export function registerWorkbenchToolPack(ctx: ToolPackContext): void {
           const headerRef = res.ref ? ` | ref:${res.ref}` : "";
           if (hits.length === 0) {
             const hint = res.ref
-              ? `no matches at ${res.commitSha ?? res.ref}.`
+              ? `no matches in the searched ${res.coverage} at ${res.commitSha ?? res.ref}.`
               : `no matches in cached repo files. Run vault_code(action="index_repo") to cache repo files.`;
             return reply(
-              `GREP q="${args.query}" (0) | source:${res.source}${headerSha}${headerRef} — ${hint}`,
+              `GREP q="${args.query}" (0) | source:${res.source}${headerSha}${headerRef} | coverage:${res.coverage} — ${hint}`,
               data,
             );
           }
           const lines = [
-            `GREP q="${args.query}" (${hits.length}) | source:${res.source}${headerSha}${headerRef}`,
+            `GREP q="${args.query}" (${hits.length}) | source:${res.source}${headerSha}${headerRef} | coverage:${res.coverage}`,
             ...hits.map((h) => `- ${h.file}:${h.line} | sha:${h.commitSha ?? "unknown"} | ${h.snippet}`),
           ];
           return reply(lines.join("\n"), data, { truncated: res.matches.length > limit });

@@ -34,6 +34,9 @@ const SKIP_DIRS = new Set([
 const MAX_FILE_BYTES = 512 * 1024;
 const DEFAULT_MAX_FILES = 2000;
 const DEFAULT_MAX_COMMITS = 100;
+// Version the indexing policy so an existing unchanged SHA can be reindexed
+// once when previously unsupported dependency files become supported.
+const CODE_INDEX_POLICY = "json-imports-v1";
 
 const EXT_TO_LANG: Record<string, string> = {
   ".ts": "typescript",
@@ -44,6 +47,7 @@ const EXT_TO_LANG: Record<string, string> = {
   ".jsx": "javascript",
   ".mjs": "javascript",
   ".cjs": "javascript",
+  ".json": "json",
   ".py": "python",
   ".rs": "rust",
   ".go": "go",
@@ -201,6 +205,8 @@ export interface CodeDepImport {
 
 export interface CodeDependenciesResult {
   file: string;
+  /** Whether the requested file was present in the searched source set. */
+  fileFound: boolean;
   repoRoot: string;
   imports: CodeDepImport[];
   importedBy: string[];
@@ -862,6 +868,7 @@ function resolveImportPath(
         `${base}.jsx`,
         `${base}.mjs`,
         `${base}.cjs`,
+        `${base}.json`,
         `${base}/index.ts`,
         `${base}/index.tsx`,
         `${base}/index.js`,
@@ -1205,6 +1212,7 @@ function commitCodeIndexUpdate(
     stampAllFilesHead?: boolean;
     workingTreePaths?: Set<string>;
     ownerIdentity?: string;
+    indexPolicy?: string;
   },
 ): { symbolsIndexed: number; depsIndexed: number; commitsIndexed: number; totalFiles: number } {
   const nowIso = new Date().toISOString();
@@ -1393,7 +1401,15 @@ function commitCodeIndexUpdate(
       for (const relPath of opts.workingTreePaths) clearSha.run(repoKey, relPath);
       if (!headSha) db.prepare("DELETE FROM meta WHERE key = ?").run(`code_head:${repoKey}`);
     }
+    if (opts.indexPolicy) {
+      db.prepare("INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)").run(
+        `code_policy:${repoKey}`, opts.indexPolicy,
+      );
+    }
     if (opts.ownerIdentity) {
+      // Uploaded deltas are not GitHub-verified snapshots, even if the caller
+      // uses a GitHub URL as a repo key. Require a new verified refresh.
+      db.prepare("DELETE FROM meta WHERE key = ?").run(`code_policy:${repoKey}`);
       db.prepare("INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)").run(
         `code_owner:${repoKey}`,
         opts.ownerIdentity,
@@ -1568,7 +1584,14 @@ export async function indexGitHubRepository(
   }
 
   const existingVerifiedHead = getStoredCodeHead(vdb.db, repoKey);
-  const allHaveContent = existingHashes.size > 0 && existingHasContent.size === existingHashes.size;
+  const indexPolicy = `${CODE_INDEX_POLICY}:maxFiles=${maxFiles}`;
+  const policyRow = vdb.db.prepare("SELECT value FROM meta WHERE key = ?")
+    .get(`code_policy:${repoKey}`) as { value?: string } | undefined;
+  const policyMatches = policyRow?.value === indexPolicy;
+  const allHaveContent = policyMatches && Boolean(existingVerifiedHead) &&
+    existingHashes.size > 0 && existingHasContent.size === existingHashes.size &&
+    canUseGitHubHeadIndex(vdb.db, repoKey, existingVerifiedHead!);
+
 
   const snap = await fetchGitHubRepoSnapshot(parsed, {
     branch: opts?.branch,
@@ -1676,7 +1699,7 @@ export async function indexGitHubRepository(
   const updates: PreparedFileUpdate[] = [];
   for (const f of accepted) {
     const hash = sha256(f.content);
-    if (existingHashes.get(f.relPath) === hash && existingHasContent.has(f.relPath)) continue;
+    if (policyMatches && existingHashes.get(f.relPath) === hash && existingHasContent.has(f.relPath)) continue;
 
     const lineCount = f.content.length === 0 ? 0 : f.content.split(/\r?\n/).length;
     const symbols = extractSymbols(f.content, f.language);
@@ -1706,6 +1729,7 @@ export async function indexGitHubRepository(
     includeCommits: true,
     verifiedHeadSha: snap.headSha,
     stampAllFilesHead: true,
+    indexPolicy,
   });
 
   return {
@@ -1846,13 +1870,22 @@ export function ingestRemoteFiles(
 
   const existingHashes = new Map<string, string>();
   const existingHasContent = new Set<string>();
+  const existingPins = new Map<string, string | null>();
   const existingRows = vdb.db
-    .prepare("SELECT rel_path, content_hash, content IS NOT NULL AS has_content FROM code_files WHERE repo_root = ?")
-    .all(repoKey) as Array<{ rel_path: string; content_hash: string; has_content: number }>;
+    .prepare("SELECT rel_path, content_hash, content IS NOT NULL AS has_content, commit_sha FROM code_files WHERE repo_root = ?")
+    .all(repoKey) as Array<{ rel_path: string; content_hash: string; has_content: number; commit_sha: string | null }>;
   for (const r of existingRows) {
     existingHashes.set(r.rel_path, r.content_hash);
+    existingPins.set(r.rel_path, r.commit_sha);
     if (r.has_content) existingHasContent.add(r.rel_path);
   }
+  // An unanchored push can leave cached files from several revisions. Only
+  // carry forward untouched rows if the submitted base names a coherent
+  // current snapshot. Never stamp other revisions as the new commit.
+  const canCarryForward = Boolean(
+    baseSha && existingHead && baseSha === existingHead &&
+    canUseGitHubHeadIndex(vdb.db, repoKey, existingHead),
+  );
 
   const knownFiles = new Set<string>(opts.replaceIndex ? [] : existingHashes.keys());
   const removedSet = new Set<string>();
@@ -1879,7 +1912,8 @@ export function ingestRemoteFiles(
 
   const updates: PreparedFileUpdate[] = [];
   for (const f of validatedFiles) {
-    if (existingHashes.get(f.relPath) === f.hash && existingHasContent.has(f.relPath)) continue;
+    if (existingHashes.get(f.relPath) === f.hash && existingHasContent.has(f.relPath) &&
+        existingPins.get(f.relPath)?.toLowerCase() === commitSha) continue;
 
     const lineCount = f.content.length === 0 ? 0 : f.content.split(/\r?\n/).length;
     const symbols = extractSymbols(f.content, f.language);
@@ -1922,7 +1956,7 @@ export function ingestRemoteFiles(
     commits,
     includeCommits: commits.length > 0,
     verifiedHeadSha: commitSha,
-    stampAllFilesHead: Boolean(opts.replaceIndex || baseSha),
+    stampAllFilesHead: Boolean(opts.replaceIndex || canCarryForward),
     ownerIdentity: authIdentity,
   });
 
@@ -2172,7 +2206,7 @@ export function getCodeDependencies(
   const normRoot = resolveStoredRepoKey(db, opts.repoRoot);
 
   if (!normFile) {
-    return { file: "", repoRoot: normRoot ?? "", imports: [], importedBy: [] };
+    return { file: "", fileFound: false, repoRoot: normRoot ?? "", imports: [], importedBy: [] };
   }
 
   const rootClause = normRoot ? " AND repo_root = ?" : "";
@@ -2216,7 +2250,7 @@ export function getCodeDependencies(
   const resolvedRoot = matched?.repo_root ?? normRoot ?? "";
 
   if (!resolvedRoot) {
-    return { file: resolvedFile, repoRoot: "", imports: [], importedBy: [] };
+    return { file: resolvedFile, fileFound: false, repoRoot: "", imports: [], importedBy: [] };
   }
 
   const importRows = db
@@ -2239,6 +2273,7 @@ export function getCodeDependencies(
 
   return {
     file: resolvedFile,
+    fileFound: Boolean(matched),
     repoRoot: resolvedRoot,
     imports: importRows.map((r) => ({
       targetSpec: r.target_spec,
@@ -2452,12 +2487,15 @@ export interface HistoricalDepEntry {
   resolvedPath: string | null;
 }
 
+export type CodeSourceCoverage = "indexed_subset" | "bounded_snapshot" | "revision_cache";
+
 export interface HistoricalRepoSnapshot {
   repoRoot: string;
   commitSha: string;
   ref?: string;
   source: "cache" | "git" | "github";
   useHeadIndex: boolean;
+  coverage: CodeSourceCoverage;
   files: HistoricalFileEntry[];
   symbols: CodeSymbolRecord[];
   deps: HistoricalDepEntry[];
@@ -2482,6 +2520,7 @@ interface CachedSnapshotPayload {
 }
 
 const historicalSnapshotCache = new Map<string, CachedSnapshotPayload>();
+const pendingHistoricalSnapshots = new Map<string, Promise<CachedSnapshotPayload>>();
 
 function getCachedSnapshot(key: string): CachedSnapshotPayload | undefined {
   const hit = historicalSnapshotCache.get(key);
@@ -2579,10 +2618,7 @@ function getCleanHeadForRepo(db: DatabaseSync, repoKey: string | null): string |
   if (!repoKey) return null;
   const storedHead = getStoredCodeHead(db, repoKey)?.toLowerCase() ?? null;
   if (!storedHead) return null;
-  if (path.isAbsolute(repoKey)) {
-    return canUseLocalHeadIndex(db, repoKey, storedHead) ? storedHead : null;
-  }
-  return storedHead;
+  return (path.isAbsolute(repoKey) ? canUseLocalHeadIndex(db, repoKey, storedHead) : canUseGitHubHeadIndex(db, repoKey, storedHead)) ? storedHead : null;
 }
 
 export function resolveRemoteIngestedRefSha(
@@ -2839,22 +2875,12 @@ export async function loadHistoricalRepoSnapshot(
   const cacheKey = `${resolved.repoKey}@${resolved.commitSha}`;
 
   if (resolved.kind === "git") {
-    if (canUseLocalHeadIndex(vdb.db, resolved.repoKey, resolved.commitSha)) {
-      return {
-        repoRoot: resolved.repoKey,
-        commitSha: resolved.commitSha,
-        ref: resolved.ref,
-        source: "cache",
-        useHeadIndex: true,
-        files: [],
-        symbols: [],
-        deps: [],
-      };
-    }
-
+    // A working-tree index may omit a tracked-but-deleted file or have a
+    // lower file limit than the commit tree even when every surviving row is
+    // tagged HEAD. An explicit ref must inspect the immutable tree instead.
     const cached = getCachedSnapshot(cacheKey);
     if (cached) {
-      return { ...cached, ref: resolved.ref, useHeadIndex: false };
+      return { ...cached, ref: resolved.ref, useHeadIndex: false, coverage: "bounded_snapshot" };
     }
 
     const artifacts = loadGitSnapshotAtSha(resolved.repoKey, resolved.commitSha);
@@ -2865,78 +2891,76 @@ export async function loadHistoricalRepoSnapshot(
       ...artifacts,
     };
     setCachedSnapshot(cacheKey, payload);
-    return { ...payload, ref: resolved.ref, useHeadIndex: false };
+    return { ...payload, ref: resolved.ref, useHeadIndex: false, coverage: "bounded_snapshot" };
   }
 
   if (resolved.kind === "github" && resolved.gh) {
-    if (canUseGitHubHeadIndex(vdb.db, resolved.repoKey, resolved.commitSha)) {
-      return {
-        repoRoot: resolved.repoKey,
-        commitSha: resolved.commitSha,
-        ref: resolved.ref,
-        source: "cache",
-        useHeadIndex: true,
-        files: [],
-        symbols: [],
-        deps: [],
-      };
-    }
-
+    // Explicit ref queries share the same immutable bounded snapshot, including
+    // JSON and other text. A cached index can contain only a selected subset or
+    // on-demand file rows without their symbols; a matching head SHA alone is
+    // not proof of complete coverage.
     const cached = getCachedSnapshot(cacheKey);
     if (cached) {
-      return { ...cached, ref: resolved.ref, useHeadIndex: false };
+      return { ...cached, ref: resolved.ref, useHeadIndex: false, coverage: "bounded_snapshot" };
     }
 
-    const extracted = await fetchGitHubTarballAtSha(resolved.gh, resolved.commitSha);
-    const codeFiles: HistoricalFileEntry[] = [];
-    const otherTextFiles: HistoricalFileEntry[] = [];
-    for (const entry of extracted) {
-      const relPath = normalizeRemoteRelPath(entry.relPath);
-      if (!relPath || hasSkippedDirSegment(relPath)) continue;
-      const ext = path.extname(relPath).toLowerCase();
-      const codeLang = EXT_TO_LANG[ext];
-      if (codeLang && codeFiles.length >= DEFAULT_MAX_FILES) continue;
-      if (!codeLang && otherTextFiles.length >= DEFAULT_MAX_FILES) continue;
-      const text = bufferToUtf8IfText(entry.content);
-      if (text === null) continue;
-      if (codeLang) {
-        codeFiles.push({ relPath, language: codeLang, content: text });
-      } else {
-        otherTextFiles.push({ relPath, language: "text", content: text });
-      }
-    }
+    let pending = pendingHistoricalSnapshots.get(cacheKey);
+    if (!pending) {
+      const gh = resolved.gh;
+      pending = (async () => {
+        const extracted = await fetchGitHubTarballAtSha(gh, resolved.commitSha);
+        const codeFiles: HistoricalFileEntry[] = [];
+        const otherTextFiles: HistoricalFileEntry[] = [];
+        for (const entry of extracted) {
+          const relPath = normalizeRemoteRelPath(entry.relPath);
+          if (!relPath || hasSkippedDirSegment(relPath)) continue;
+          const ext = path.extname(relPath).toLowerCase();
+          const codeLang = EXT_TO_LANG[ext];
+          if (codeLang && codeFiles.length >= DEFAULT_MAX_FILES) continue;
+          if (!codeLang && otherTextFiles.length >= DEFAULT_MAX_FILES) continue;
+          const text = bufferToUtf8IfText(entry.content);
+          if (text === null) continue;
+          if (codeLang) {
+            codeFiles.push({ relPath, language: codeLang, content: text });
+          } else {
+            otherTextFiles.push({ relPath, language: "text", content: text });
+          }
+        }
 
-    const artifacts = buildSnapshotArtifacts(resolved.repoKey, [...codeFiles, ...otherTextFiles]);
-    const payload: CachedSnapshotPayload = {
-      repoRoot: resolved.repoKey,
-      commitSha: resolved.commitSha,
-      source: "github",
-      ...artifacts,
-    };
-    setCachedSnapshot(cacheKey, payload);
-    return { ...payload, ref: resolved.ref, useHeadIndex: false };
+        const artifacts = buildSnapshotArtifacts(resolved.repoKey, [...codeFiles, ...otherTextFiles]);
+        const payload: CachedSnapshotPayload = {
+          repoRoot: resolved.repoKey,
+          commitSha: resolved.commitSha,
+          source: "github",
+          ...artifacts,
+        };
+        setCachedSnapshot(cacheKey, payload);
+        return payload;
+      })();
+      pendingHistoricalSnapshots.set(cacheKey, pending);
+    }
+    let payload: CachedSnapshotPayload;
+    try {
+      payload = await pending;
+    } finally {
+      if (pendingHistoricalSnapshots.get(cacheKey) === pending) pendingHistoricalSnapshots.delete(cacheKey);
+    }
+    return { ...payload, ref: resolved.ref, useHeadIndex: false, coverage: "bounded_snapshot" };
   }
 
   // Remotely ingested (non-GitHub, non-local) repository
-  if (resolved.matchesStoredHead) {
-    const headCount =
-      (
-        vdb.db
-          .prepare("SELECT COUNT(*) AS cnt FROM code_files WHERE repo_root = ?")
-          .get(resolved.repoKey) as { cnt: number } | undefined
-      )?.cnt ?? 0;
-    if (headCount > 0) {
-      return {
-        repoRoot: resolved.repoKey,
-        commitSha: resolved.commitSha,
-        ref: resolved.ref,
-        source: "cache",
-        useHeadIndex: true,
-        files: [],
-        symbols: [],
-        deps: [],
-      };
-    }
+  if (resolved.matchesStoredHead && canUseGitHubHeadIndex(vdb.db, resolved.repoKey, resolved.commitSha)) {
+    return {
+      repoRoot: resolved.repoKey,
+      commitSha: resolved.commitSha,
+      ref: resolved.ref,
+      source: "cache",
+      useHeadIndex: true,
+      coverage: "indexed_subset",
+      files: [],
+      symbols: [],
+      deps: [],
+    };
   }
 
   const revRows = vdb.db
@@ -2968,6 +2992,7 @@ export async function loadHistoricalRepoSnapshot(
     ref: resolved.ref,
     source: "cache",
     useHeadIndex: false,
+    coverage: "revision_cache",
     ...artifacts,
   };
 }
@@ -3057,7 +3082,7 @@ async function searchCodeSymbolsWithResolved(
   vdb: VaultDatabase,
   opts: SearchCodeSymbolsOptions,
   resolved: ResolvedRepoRef,
-): Promise<{ repoRoot: string | null; commitSha: string | null; ref?: string; items: CodeSymbolRecord[] }> {
+): Promise<{ repoRoot: string | null; commitSha: string | null; ref?: string; coverage: CodeSourceCoverage; items: CodeSymbolRecord[] }> {
   const limit = Math.max(1, Math.min(50, opts.limit ?? 15));
   const snap = await loadHistoricalRepoSnapshot(vdb, { resolved });
   if (snap.useHeadIndex) {
@@ -3067,16 +3092,16 @@ async function searchCodeSymbolsWithResolved(
       kind: opts.kind,
       limit,
     });
-    return { repoRoot: snap.repoRoot, commitSha: snap.commitSha, ref: snap.ref, items };
+    return { repoRoot: snap.repoRoot, commitSha: snap.commitSha, ref: snap.ref, coverage: snap.coverage, items };
   }
   const items = searchSnapshotSymbols(snap.symbols, opts.query, opts.kind, limit);
-  return { repoRoot: snap.repoRoot, commitSha: snap.commitSha, ref: snap.ref, items };
+  return { repoRoot: snap.repoRoot, commitSha: snap.commitSha, ref: snap.ref, coverage: snap.coverage, items };
 }
 
 export async function searchCodeSymbolsAtRef(
   vdb: VaultDatabase,
   opts: SearchCodeSymbolsOptions & { branch?: string; commitSha?: string },
-): Promise<{ repoRoot: string | null; commitSha: string | null; ref?: string; items: CodeSymbolRecord[] }> {
+): Promise<{ repoRoot: string | null; commitSha: string | null; ref?: string; coverage: CodeSourceCoverage; items: CodeSymbolRecord[] }> {
   const requestedRef = extractRequestedRef(opts.repoRoot, opts.branch, opts.commitSha);
   if (!requestedRef) {
     const items = searchCodeSymbols(vdb.db, opts);
@@ -3085,7 +3110,7 @@ export async function searchCodeSymbolsAtRef(
       (items.length > 0 && items.every((i) => i.repoRoot === items[0]!.repoRoot)
         ? items[0]!.repoRoot
         : null);
-    return { repoRoot, commitSha: getCleanHeadForRepo(vdb.db, repoRoot), items };
+    return { repoRoot, commitSha: getCleanHeadForRepo(vdb.db, repoRoot), coverage: "indexed_subset", items };
   }
 
   const resolved = await resolveRepoRef(vdb.db, {
@@ -3099,11 +3124,11 @@ export async function searchCodeSymbolsAtRef(
 export async function getCodeDependenciesAtRef(
   vdb: VaultDatabase,
   opts: GetCodeDependenciesOptions & { branch?: string; commitSha?: string },
-): Promise<CodeDependenciesResult & { commitSha: string | null; ref?: string }> {
+): Promise<CodeDependenciesResult & { commitSha: string | null; ref?: string; coverage: CodeSourceCoverage }> {
   const requestedRef = extractRequestedRef(opts.repoRoot, opts.branch, opts.commitSha);
   if (!requestedRef) {
     const res = getCodeDependencies(vdb.db, opts);
-    return { ...res, commitSha: getCleanHeadForRepo(vdb.db, res.repoRoot || null) };
+    return { ...res, commitSha: getCleanHeadForRepo(vdb.db, res.repoRoot || null), coverage: "indexed_subset" };
   }
 
   const snap = await loadHistoricalRepoSnapshot(vdb, {
@@ -3113,18 +3138,20 @@ export async function getCodeDependenciesAtRef(
   });
   if (snap.useHeadIndex) {
     const res = getCodeDependencies(vdb.db, { file: opts.file, repoRoot: snap.repoRoot });
-    return { ...res, commitSha: snap.commitSha, ref: snap.ref };
+    return { ...res, commitSha: snap.commitSha, ref: snap.ref, coverage: snap.coverage };
   }
 
   const normFile = opts.file.trim().replace(/\\/g, "/").replace(/^\.\//, "");
   if (!normFile) {
     return {
       file: "",
+      fileFound: false,
       repoRoot: snap.repoRoot,
       imports: [],
       importedBy: [],
       commitSha: snap.commitSha,
       ref: snap.ref,
+      coverage: snap.coverage,
     };
   }
 
@@ -3155,11 +3182,13 @@ export async function getCodeDependenciesAtRef(
 
   return {
     file: resolvedFile,
+    fileFound: Boolean(matched),
     repoRoot: snap.repoRoot,
     imports,
     importedBy,
     commitSha: snap.commitSha,
     ref: snap.ref,
+    coverage: snap.coverage,
   };
 }
 
@@ -3167,7 +3196,7 @@ async function findCodeCommitsWithResolved(
   vdb: VaultDatabase,
   opts: FindCodeCommitsOptions,
   resolved: ResolvedRepoRef,
-): Promise<{ repoRoot: string | null; commitSha: string | null; ref?: string; items: CodeCommitRecord[] }> {
+): Promise<{ repoRoot: string | null; commitSha: string | null; ref?: string; historyScope: "pinned_ancestry" | "exact_cached_commit" | "indexed_history"; items: CodeCommitRecord[] }> {
   const limit = Math.max(1, Math.min(50, opts.limit ?? 15));
 
   if (resolved.kind === "git") {
@@ -3178,74 +3207,37 @@ async function findCodeCommitsWithResolved(
     }
     const mapped: CodeCommitRecord[] = commits.map((c) => ({ repoRoot: resolved.repoKey, ...c }));
     const items = filterCommitsInMemory(mapped, opts.query, opts.file, limit);
-    return { repoRoot: resolved.repoKey, commitSha: resolved.commitSha, ref: resolved.ref, items };
+    return { repoRoot: resolved.repoKey, commitSha: resolved.commitSha, ref: resolved.ref, historyScope: "pinned_ancestry", items };
   }
 
   if (resolved.kind === "github" && resolved.gh) {
-    if (resolved.matchesStoredHead) {
-      const topRow = vdb.db
-        .prepare(
-          `SELECT LOWER(sha) AS sha FROM code_commits
-           WHERE repo_root = ?
-           ORDER BY committed_at DESC, rowid DESC
-           LIMIT 1`,
-        )
-        .get(resolved.repoKey) as { sha?: string } | undefined;
-      if (topRow?.sha === resolved.commitSha) {
-        const items = findCodeCommits(vdb.db, {
-          query: opts.query,
-          file: opts.file,
-          repoRoot: resolved.repoKey,
-          limit,
-        });
-        return { repoRoot: resolved.repoKey, commitSha: resolved.commitSha, ref: resolved.ref, items };
-      }
-    }
-
+    // code_commits is an accumulation of prior indexing runs, potentially
+    // including commits on another branch. Timestamp ordering is not ancestry.
     const fetched = await fetchGitHubCommitsAtSha(resolved.gh, resolved.commitSha, {
       limit: Math.max(50, limit * 4),
     });
     const mapped: CodeCommitRecord[] = fetched.map((c) => ({ repoRoot: resolved.repoKey, ...c }));
     const items = filterCommitsInMemory(mapped, opts.query, opts.file, limit);
-    return { repoRoot: resolved.repoKey, commitSha: resolved.commitSha, ref: resolved.ref, items };
+    return { repoRoot: resolved.repoKey, commitSha: resolved.commitSha, ref: resolved.ref, historyScope: "pinned_ancestry", items };
   }
 
-  // Remotely ingested repository
-  if (resolved.matchesStoredHead) {
-    const items = findCodeCommits(vdb.db, {
-      query: opts.query,
-      file: opts.file,
-      repoRoot: resolved.repoKey,
-      limit,
-    });
-    return { repoRoot: resolved.repoKey, commitSha: resolved.commitSha, ref: resolved.ref, items };
-  }
-
-  const targetRow = vdb.db
-    .prepare(
-      "SELECT committed_at FROM code_commits WHERE repo_root = ? AND LOWER(sha) = ? LIMIT 1",
-    )
-    .get(resolved.repoKey, resolved.commitSha) as { committed_at?: string } | undefined;
-  if (!targetRow?.committed_at) {
-    return { repoRoot: resolved.repoKey, commitSha: resolved.commitSha, ref: resolved.ref, items: [] };
-  }
-
-  const rows = vdb.db
+  // Remote ingestion carries SHA and timestamp, but not a parent graph.
+  // Never claim unrelated or unknown ancestors are part of the requested commit.
+  const row = vdb.db
     .prepare(
       `SELECT repo_root, sha, short_sha, author, committed_at, subject, files_json
-       FROM code_commits
-       WHERE repo_root = ? AND committed_at <= ?
-       ORDER BY committed_at DESC`,
+       FROM code_commits WHERE repo_root = ? AND LOWER(sha) = ? LIMIT 1`,
     )
-    .all(resolved.repoKey, targetRow.committed_at) as unknown as RawCommitRow[];
-  const items = filterCommitsInMemory(rows.map(mapCommitRow), opts.query, opts.file, limit);
-  return { repoRoot: resolved.repoKey, commitSha: resolved.commitSha, ref: resolved.ref, items };
+    .get(resolved.repoKey, resolved.commitSha) as RawCommitRow | undefined;
+  const items = filterCommitsInMemory(row ? [mapCommitRow(row)] : [], opts.query, opts.file, limit);
+  return { repoRoot: resolved.repoKey, commitSha: resolved.commitSha, ref: resolved.ref, historyScope: "exact_cached_commit", items };
+
 }
 
 export async function findCodeCommitsAtRef(
   vdb: VaultDatabase,
   opts: FindCodeCommitsOptions & { branch?: string; commitSha?: string },
-): Promise<{ repoRoot: string | null; commitSha: string | null; ref?: string; items: CodeCommitRecord[] }> {
+): Promise<{ repoRoot: string | null; commitSha: string | null; ref?: string; historyScope: "pinned_ancestry" | "exact_cached_commit" | "indexed_history"; items: CodeCommitRecord[] }> {
   const requestedRef = extractRequestedRef(opts.repoRoot, opts.branch, opts.commitSha);
   if (!requestedRef) {
     const items = findCodeCommits(vdb.db, opts);
@@ -3254,7 +3246,7 @@ export async function findCodeCommitsAtRef(
       (items.length > 0 && items.every((i) => i.repoRoot === items[0]!.repoRoot)
         ? items[0]!.repoRoot
         : null);
-    return { repoRoot, commitSha: getCleanHeadForRepo(vdb.db, repoRoot), items };
+    return { repoRoot, commitSha: getCleanHeadForRepo(vdb.db, repoRoot), historyScope: "indexed_history", items };
   }
 
   const resolved = await resolveRepoRef(vdb.db, {

@@ -289,7 +289,8 @@ CREATE TABLE IF NOT EXISTS verifications (
   issue_kind    TEXT NOT NULL DEFAULT 'none',
   detail        TEXT NOT NULL DEFAULT '',
   evidence_path TEXT,
-  checked_at    TEXT NOT NULL
+  checked_at    TEXT NOT NULL,
+  evidence_json TEXT
 );
 
 CREATE INDEX IF NOT EXISTS idx_verifications_target ON verifications(target_type, target_id, checked_at DESC);
@@ -415,6 +416,7 @@ export class VaultDatabase {
     ensureColumn("code_files", "commit_sha", "TEXT");
     ensureColumn("facts", "commit_sha", "TEXT");
     ensureColumn("facts", "stage", "TEXT NOT NULL DEFAULT 'general'");
+    ensureColumn("verifications", "evidence_json", "TEXT");
     ensureColumn("work_claims", "lease_id", "TEXT");
     ensureColumn("work_claims", "repo_root", "TEXT");
     ensureColumn("work_claims", "commit_sha", "TEXT");

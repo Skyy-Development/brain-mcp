@@ -23,6 +23,8 @@ services:
       VAULT_PUBLIC_URL: ${VAULT_PUBLIC_URL:-}
       VAULT_ADMIN_PASSWORD: ${VAULT_ADMIN_PASSWORD:-}
       VAULT_OAUTH_SECRET: ${VAULT_OAUTH_SECRET:-}
+      # Optional exact socket peer IPs for trusted reverse proxies that sanitize X-Forwarded-For.
+      VAULT_TRUSTED_PROXY_IPS: ${VAULT_TRUSTED_PROXY_IPS:-}
       # Direct GitHub API sync for private repos (fine-grained PAT with Contents: Read)
       GITHUB_TOKEN: ${GITHUB_TOKEN:-}
       VAULT_GITHUB_TOKEN: ${VAULT_GITHUB_TOKEN:-}

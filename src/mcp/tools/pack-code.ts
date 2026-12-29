@@ -224,15 +224,16 @@ export function registerCodeToolPack(ctx: ToolPackContext): void {
             repoRoot: res.repoRoot,
             commitSha: res.commitSha,
             ...(res.ref ? { ref: res.ref } : {}),
+            coverage: res.coverage,
             count: hits.length,
             items: hits.map(symbolRef),
           };
           if (hits.length === 0) {
-            const hint = res.ref ? "" : ' Run vault_code(action="index_repo") if not indexed.';
+            const hint = res.ref ? " Results cover the available source subset only." : ' Run vault_code(action="index_repo") if not indexed.';
             return reply(`SYMBOLS q="${q}" (0)${refTag} — no matches.${hint}`, data);
           }
           const lines = [
-            `SYMBOLS q="${q}" (${hits.length})${args.kind ? ` kind:${args.kind}` : ""}${refTag}`,
+            `SYMBOLS q="${q}" (${hits.length})${args.kind ? ` kind:${args.kind}` : ""}${refTag} | coverage:${res.coverage}`,
             ...hits.map(
               (s, idx) =>
                 `${idx + 1}. ${s.kind} ${s.name} — ${s.relPath}:${s.startLine}-${s.endLine}\n   ${s.signature}`,
@@ -257,6 +258,7 @@ export function registerCodeToolPack(ctx: ToolPackContext): void {
             repoRoot: res.repoRoot,
             commitSha: res.commitSha,
             ...(res.ref ? { ref: res.ref } : {}),
+            historyScope: res.historyScope,
             count: commits.length,
             items: commits.map(commitRef),
           };
@@ -270,7 +272,7 @@ export function registerCodeToolPack(ctx: ToolPackContext): void {
             return reply(`COMMITS (0)${filterTag ? ` ${filterTag}` : ""}${refTag} — no matches.`, data);
           }
           const lines = [
-            `COMMITS (${commits.length})${filterTag ? ` ${filterTag}` : ""}${refTag}`,
+            `COMMITS (${commits.length})${filterTag ? ` ${filterTag}` : ""}${refTag} | history:${res.historyScope}`,
             ...commits.map(
               (c, idx) =>
                 `${idx + 1}. ${c.shortSha} ${c.committedAt.slice(0, 10)} (${c.author}) ${c.subject}\n   files: ${formatFileList(c.files)}`,
@@ -292,12 +294,13 @@ export function registerCodeToolPack(ctx: ToolPackContext): void {
           });
           const refTag = `${res.commitSha ? ` | sha:${res.commitSha}` : ""}${res.ref ? ` | ref:${res.ref}` : ""}`;
           const lines = [
-            `DEPS ${res.file}${refTag} | imports:${res.imports.length} | imported_by:${res.importedBy.length}`,
+            `DEPS ${res.file}${refTag} | coverage:${res.coverage} | imports:${res.imports.length} | imported_by:${res.importedBy.length}`,
+            ...(res.fileFound ? [] : ["File not found in the searched source set; this does not establish absence from the complete repository."]),
           ];
           if (res.imports.length > 0) {
             lines.push("IMPORTS:");
             for (const imp of res.imports) {
-              lines.push(`- ${imp.targetSpec} -> ${imp.resolvedPath ?? "(external)"}`);
+              lines.push(`- ${imp.targetSpec} -> ${imp.resolvedPath ?? (imp.targetSpec.startsWith(".") ? "(unresolved relative path)" : "(external or unresolved)")}`);
             }
           }
           if (res.importedBy.length > 0) {
@@ -309,6 +312,8 @@ export function registerCodeToolPack(ctx: ToolPackContext): void {
           const cap = 100;
           return reply(lines.join("\n"), {
             file: res.file,
+            fileFound: res.fileFound,
+            coverage: res.coverage,
             repoRoot: res.repoRoot,
             commitSha: res.commitSha,
             ...(res.ref ? { ref: res.ref } : {}),

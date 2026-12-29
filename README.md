@@ -11,7 +11,7 @@
 ╚══════════════════════════════════════════════════════════════════════════════════╝
 ```
 
-A high-performance, local-first **Model Context Protocol (MCP) Knowledge Vault** engineered to help AI agents take notes, maintain summaries, and recall project context while cutting context-window token burn by **70–90%**.
+A local-first **Model Context Protocol (MCP) Knowledge Vault** engineered to help AI agents take notes, maintain summaries, and recall project context efficiently. Built-in telemetry estimates retrieved context savings against a full-read baseline; it does not measure model billing or end-to-end development time.
 
 ---
 
@@ -23,7 +23,7 @@ A high-performance, local-first **Model Context Protocol (MCP) Knowledge Vault**
              ▼                                                                │
   ┌────────────────────────────────────────────┐                              │
   │ MCP Transports: Stdio  |  Streamable HTTP  │                              │
-  │  • 7 lean tools (~850t total schema cost)  │                              │
+  │  • 7 core tools + discoverable extensions │                              │
   │  • 4 vault:// resources + 3 MCP prompts    │                              │
   └─────────────────────┬──────────────────────┘                              │
                         ▼                                                     │
@@ -67,7 +67,7 @@ node dist/cli.js serve
 
 ---
 
-## The 7 Lean MCP Tools
+## Core MCP Tools
 
 | Tool | Role | Token-Saving Mechanism |
 | :--- | :--- | :--- |
@@ -78,6 +78,14 @@ node dist/cli.js serve
 | `vault_patch` | Surgical editor | `upsert_section`, `append_section`, `replace_block`, `update_meta`, `supersede` with `expected_rev` OCC |
 | `vault_graph` | Knowledge graph explorer | 1-hop / 2-hop wikilinks, backlinks, supersedes chains, dangling & orphan detection |
 | `vault_maintain` | Compaction & telemetry | `stats`, `compact_sessions`, `archive`, `lint`, `reindex` |
+
+Tool discovery is paginated: the first page contains the seven core tools, with an extension page for code indexing, workbench, verification, graph crawling, collaboration, and other features. Clients that cannot follow discovery cursors may set `VAULT_TOOL_PROFILE=full`. The actual schema footprint depends on the client and requested tools.
+
+For `format=json`, the token budget estimates one serialized result envelope including metadata. The MCP text compatibility block and structured result represent the same data; clients may account for them differently. Briefs reserve checkpoint identity first, and long omission lists can be summarized by counts. Missing requested sections or ranges report `not_found`; mixed section matches report `partial`.
+
+The workbench can attach PNG, JPEG, GIF, WebP, and AVIF references to a project or note, optionally pinned to a GitHub commit. Media storage and inline MCP content have separate size limits (HTTP request limits also apply). For historical source inspection, always pass an explicit commit SHA and inspect the returned provenance; a partial result is not proof that a file or symbol is absent.
+
+Do not delete `.vault/index.db` to rebuild the index: current SQLite-backed records include facts, tasks, collaboration state, and workbench metadata. Use the verified backup/recovery procedure in [deploy/DOCKER.md](deploy/DOCKER.md).
 
 ### Built-In MCP Resources & Prompts
 - **Resources:** `vault://index`, `vault://stats`, `vault://project/{slug}/brief`, `vault://note/{id}`

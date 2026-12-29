@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { getNoteByIdOrPath } from "../../store/search.js";
+import { getNoteByIdOrPath, normalizeProjectSlug } from "../../store/search.js";
 import {
   auditVaultKnowledge,
   collectRefreshRequests,
@@ -10,12 +10,17 @@ import {
   verifyNote,
   type DowngradedItem,
   type VerificationFinding,
+  type ContradictionEvidenceSide,
   type VerificationTargetType,
 } from "../../store/verifier.js";
 import type { ToolPackContext } from "./shared.js";
 
-function findingRef({ targetType, targetId, status, confidence, issueKind, evidencePath, checkedAt }: VerificationFinding) {
-  return { targetType, targetId, status, confidence, issueKind, evidencePath, checkedAt };
+function findingRef({ targetType, targetId, status, confidence, issueKind, detail, evidencePath, checkedAt, evidence }: VerificationFinding) {
+  return {
+    targetType, targetId, status, confidence, issueKind,
+    detail: detail.slice(0, 360), evidencePath, checkedAt,
+    ...(evidence ? { evidence, requiresReview: evidence.strength !== "explicit" } : {}),
+  };
 }
 
 function verificationResult(
@@ -43,10 +48,24 @@ function verificationResult(
   };
 }
 
+function formatEvidenceSide(side: ContradictionEvidenceSide): string {
+  const rev = side.sourceNoteId && side.sourceNoteRevision !== null
+    ? ` source:[${side.sourceNoteId}]@rev${side.sourceNoteRevision}${side.sourceNoteRevisionKind === "observed_at_audit" ? "(observed)" : ""}` : "";
+  const line = side.bodyLine !== undefined ? ` bodyL${side.bodyLine}` : "";
+  const clipped = side.excerptTruncated ? " (excerpt clipped)" : "";
+  const commit = side.commitSha ? ` commit:${side.commitSha}` : "";
+  return `${side.kind}:[${side.id}]${rev}${line}${commit} ${JSON.stringify(side.excerpt)}${clipped}`;
+}
+
 function formatFindings(findings: VerificationFinding[], limit: number): string[] {
   return findings.slice(0, limit).map((f) => {
     const ev = f.evidencePath ? ` | evidence:${f.evidencePath}` : "";
-    return `- [${f.status}|${f.issueKind}] ${f.targetType}:${f.targetId} (conf:${f.confidence}) ${f.detail}${ev}`;
+    const lines = [`- [${f.status}|${f.issueKind}] ${f.targetType}:${f.targetId} (conf:${f.confidence}) ${f.detail}${ev}`];
+    if (f.evidence) {
+      lines.push(`  ${f.evidence.strength === "heuristic" ? "REVIEW ONLY" : "Explicit evidence"} — ${formatEvidenceSide(f.evidence.target)}`);
+      lines.push(`  conflicts with ${formatEvidenceSide(f.evidence.conflicting)}`);
+    }
+    return lines.join("\n");
   });
 }
 
@@ -117,7 +136,7 @@ export function registerVerifyToolPack(ctx: ToolPackContext): void {
             ...formatDowngraded(res.downgraded, limit),
           ];
           return verificationResult(lines, args.action, limit, res, {
-            project: args.project ?? null,
+            project: normalizeProjectSlug(args.project),
             notesChecked: res.notesChecked, factsChecked: res.factsChecked,
             verifiedCount: res.verifiedCount, staleCount: res.staleCount,
             driftedCount: res.driftedCount, contradictedCount: res.contradictedCount,
@@ -128,6 +147,13 @@ export function registerVerifyToolPack(ctx: ToolPackContext): void {
           const id = args.id?.trim();
           if (!id) {
             throw new Error(`vault_verify(action="check_note") requires id.`);
+          }
+          const scope = normalizeProjectSlug(args.project);
+          if (scope) {
+            const found = getNoteByIdOrPath(engine.vdb.db, id);
+            if (!found || normalizeProjectSlug(found.project) !== scope) {
+              throw new Error(`Note not found in project "${scope}".`);
+            }
           }
           const res = verifyNote(engine.vdb, id, {
             vaultRoot: engine.config.vaultRoot,
@@ -159,7 +185,7 @@ export function registerVerifyToolPack(ctx: ToolPackContext): void {
             ...formatDowngraded(res.downgraded, limit),
           ];
           return verificationResult(lines, args.action, limit, res, {
-            project: args.project ?? null,
+            project: normalizeProjectSlug(args.project),
           });
         }
 
@@ -184,7 +210,7 @@ export function registerVerifyToolPack(ctx: ToolPackContext): void {
               ...formatFindings(res.findings, limit),
             ];
             return verificationResult(lines, args.action, limit, res, {
-              project: args.project ?? null,
+              project: normalizeProjectSlug(args.project),
               freshAudit: true,
             });
           }
@@ -195,7 +221,7 @@ export function registerVerifyToolPack(ctx: ToolPackContext): void {
             ...formatDowngraded(dg.items, limit),
           ];
           return verificationResult(lines, args.action, limit, { findings: [], downgraded: dg.items }, {
-            project: args.project ?? null,
+            project: normalizeProjectSlug(args.project),
             freshAudit: false,
           });
         }

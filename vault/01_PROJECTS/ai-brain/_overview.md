@@ -9,7 +9,7 @@ tags:
   - sqlite
   - fts5
   - knowledge-vault
-tldr: Dual-plane Markdown + SQLite WAL FTS5 MCP vault cutting agent context burn by 75-96%.
+tldr: Dual-plane Markdown and SQLite WAL/FTS5 vault with progressive retrieval, graph, code memory and agent collaboration.
 created: 2026-12-29T16:42:44.000Z
 updated: 2026-12-29T16:42:44.000Z
 author: agent:antigravity
@@ -17,8 +17,8 @@ rev: 1
 ---
 
 ## Executive Summary
-- Canonical .md notes in vault/ stay Git & Obsidian native; .vault/index.db accelerates search (<5ms).
-- 7 lean MCP tools + 4 vault:// resources + 3 workflow prompts (~1.5k tok schema vs ~10k naive).
+- Markdown notes stay Git and Obsidian native; SQLite accelerates search and stores authoritative non-note state. Original v1 benchmark figures are historical.
+- Seven core tools plus discoverable extensions, resources and workflow prompts. Retrieved-context savings are estimates against a full-read baseline, not actual model billing.
 - Dual transport: zero-config Stdio + stateless Streamable HTTP daemon for concurrent swarms.
 
 ## Architecture

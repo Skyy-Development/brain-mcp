@@ -189,6 +189,7 @@ docker run -d \
 | `VAULT_HTTP_PORT` | `4173` | No | HTTP port inside container (also used by `HEALTHCHECK` & Caddy) |
 | `VAULT_BIND_ADDR` | `127.0.0.1` | No | Host interface for Docker port mapping (`0.0.0.0` for LAN) |
 | `VAULT_API_KEY` | *(empty)* | Yes* | Static Bearer token for Antigravity, Claude, Cursor, Web Studio |
+| `VAULT_TRUSTED_PROXY_IPS` | *(empty)* | No | Comma-separated exact socket-peer IPs of trusted proxies that sanitize `X-Forwarded-For`; leave empty for direct connections |
 | `VAULT_PUBLIC_URL` | *(empty)* | OAuth | Public HTTPS origin (`https://vault.yourdomain.com`) |
 | `VAULT_ADMIN_PASSWORD` | *(empty)* | OAuth | Password entered once during ChatGPT OAuth 2.1 connect |
 | `VAULT_OAUTH_SECRET` | *(empty)* | OAuth | 64-char hex HMAC key signing JWT access & 30-day refresh tokens |
@@ -249,11 +250,31 @@ where `/backups` is a private, persistent destination. The command includes
 committed WAL transactions, checks the snapshot and refuses to replace an
 existing file. The SQLite snapshot can run while the service is online.
 
-For a coordinated backup, pause external editors and other writers. The
-following Bash example briefly stops the running Compose service and uses
-its configured volume. Run it from the project directory with the current
-image already built. The archive contains private data, so store a protected
-copy off the machine.
+For a **complete offline bundle**, stop all Brain service processes, agents, file
+watchers and external editors. The `--offline` flag is your confirmation that
+these writers are stopped; it is not automatic service shutdown. Run:
+
+```bash
+node dist/cli.js backup /backups/new-bundle --full --offline --root /data/vault
+```
+
+This reserves a new private destination, snapshots SQLite while preventing
+concurrent SQL writes, copies vault files without following symlinks, checks
+SQLite integrity/foreign keys and matches indexed Markdown identities/content
+and media hashes against the database. Derived task/fact/collab/workbench mirrors
+may lag their authoritative SQL records. A SHA-256 manifest is published last;
+if it is missing, the bundle is incomplete and cannot be restored. SQLite
+sidecars are never copied. The command refuses to overwrite an existing backup
+or use a destination inside the source vault. If it detects missing/drifted
+notes or media, it stops without publishing an incomplete bundle. Inspect and
+reconcile those files first; **do not blindly reindex a damaged vault** because
+missing Markdown can cause linked revision records to be deleted. In doubt,
+keep an independent database-only snapshot and copy of the files for recovery.
+
+For Docker Compose with the default named volume, the following Bash example
+briefly stops the service and streams a complete verified bundle into a
+private archive on the host. Run it from the project directory with the current
+image already built. Pause all other writers sharing the volume as above.
 
 ```bash
 backup_dir=$(mktemp -d "$HOME/brain-backup.XXXXXXXX")
@@ -263,9 +284,8 @@ backup_dir=$(mktemp -d "$HOME/brain-backup.XXXXXXXX")
   docker compose stop ai-brain-vault
   trap 'docker compose start ai-brain-vault' EXIT
   docker compose run --rm --no-deps -T ai-brain-vault sh -ec '
-    node dist/cli.js backup /tmp/backup/index.db --root /data/vault >&2
-    tar -czf - --exclude="vault/.vault/index.db" --exclude="vault/.vault/index.db-*" \
-      -C /data vault -C /tmp backup/index.db
+    node dist/cli.js backup /tmp/brain-bundle --full --offline --root /data/vault >&2
+    tar -czf - -C /tmp brain-bundle
   ' > "$backup_dir/vault.tar.gz.partial"
   tar -tzf "$backup_dir/vault.tar.gz.partial" >/dev/null
   mv "$backup_dir/vault.tar.gz.partial" "$backup_dir/vault.tar.gz"
@@ -273,33 +293,53 @@ backup_dir=$(mktemp -d "$HOME/brain-backup.XXXXXXXX")
 )
 ```
 
+The full bundle and archive contain private database and vault contents. Store
+protected copies off the machine with permissions appropriate to your service.
+Checksums detect file corruption; they do not prove an untrusted archive is
+authentic. Only restore trusted backup bundles.
+
 ### Verify recovery in a fresh directory
 
-Use the archive from that backup and keep the live volume intact. Restore
-the files and database **before** starting the engine. Initializing against
-missing Markdown can remove notes and their linked history. Never mix a
-snapshot with another database's `-wal`, `-shm` or `-journal` files.
+Use the verified complete bundle and leave the live vault intact. The CLI
+requires a **nonexistent** destination, checks every manifest file and SQLite's
+integrity, validates matching notes/media and clears an incomplete-restore
+marker only after success. It does not initialize or reindex the original
+vault, and it never overlays another database or its `-wal`, `-shm` or `-journal`
+files. A sibling reservation is created before the destination directory, and
+an internal marker protects the copied files. If a process crashes mid-restore,
+these markers prevent the incomplete vault from being initialized; retry into
+another fresh directory.
+
+```bash
+node dist/cli.js restore /backups/new-bundle --root /data/vault-recovered
+node dist/cli.js status --root /data/vault-recovered
+```
+
+For the archive created by the Compose example (only extract your own trusted
+archive), restore into an empty recovery workspace, then inspect the newly
+created vault before changing the service's mount:
 
 ```bash
 (
   set -eu
+  umask 077
   recovered=$(mktemp -d "$HOME/brain-restore.XXXXXXXX")
   tar -xzf "$backup_dir/vault.tar.gz" -C "$recovered"
-  mv "$recovered/backup/index.db" "$recovered/vault/.vault/index.db"
-  docker run --rm --user "$(id -u):$(id -g)" -v "$recovered/vault:/data/vault" \
+  docker run --rm --user "$(id -u):$(id -g)" -v "$recovered:/recovery" \
     ai-brain-vault:latest sh -ec '
-      node dist/cli.js init
-      node dist/cli.js reindex --full
-      node dist/cli.js status
+      node dist/cli.js restore /recovery/brain-bundle --root /recovery/vault
+      node dist/cli.js status --root /recovery/vault
     '
   echo "$recovered/vault"
 )
 ```
 
-Check a known note, a task, a fact, a handoff, a published item and a media
-attachment before switching the service to the recovered directory. Active
-claims retain their original expiry times. Ensure the container user has
-write access to the restored files. Keep the original backup unchanged.
+Check a known note and revision history, a task, a fact, a handoff, a published
+item and a media attachment before switching the service to the recovered
+directory. Active claims retain their original expiry times; never start two
+live service instances from the same recovered agent state without reviewing
+ownership. Ensure the container user has read/write access to the restored
+private files. Keep the original backup unchanged.
 
 ### Zero-Friction Upgrade
 ```bash

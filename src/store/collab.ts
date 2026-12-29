@@ -7,6 +7,7 @@ import { slugify } from "../core/parser.js";
 import { applySecretPolicy } from "../core/security.js";
 import type { SecretPolicy } from "../core/types.js";
 import type { VaultDatabase } from "./db.js";
+import { parseGitHubRepo } from "./github.js";
 
 export const SCOPE_KINDS = ["file", "symbol", "task", "module"] as const;
 export type ScopeKind = (typeof SCOPE_KINDS)[number];
@@ -15,6 +16,7 @@ export const COMMIT_SHA_RE = /^[0-9a-f]{7,40}$/i;
 
 export type ClaimStatus = "active" | "released" | "expired" | "preempted";
 export type HandoffStatus = "open" | "accepted";
+export interface ClaimRevision { id: string; rev: number }
 
 export interface WorkClaimRecord {
   id: string;
@@ -153,6 +155,8 @@ function normalizeProject(project?: string | null): string | null {
 function normalizeRepoRoot(repoRoot?: string | null): string | null {
   const cleaned = repoRoot?.trim();
   if (!cleaned) return null;
+  const github = parseGitHubRepo(cleaned);
+  if (github) return github.canonicalUrl;
   if (/^[a-z][a-z0-9+.-]*:\/\//i.test(cleaned)) {
     return cleaned.replace(/\/+$/, "");
   }
@@ -198,15 +202,28 @@ function clampTtlMinutes(ttlMinutes?: number): number {
   return Math.max(1, Math.min(480, Math.trunc(ttlMinutes)));
 }
 
-function foldResource(scopeKind: ScopeKind, resource: string): string {
-  return normalizeResource(scopeKind, resource).toLowerCase();
+function canonicalResource(scopeKind: ScopeKind, resource: string, repoRoot?: string | null): string {
+  const value = normalizeResource(scopeKind, resource);
+  if (!value || !isPathScope(scopeKind) || !repoRoot) return value;
+  const root = normalizeRepoRoot(repoRoot)!;
+  const isAbsolute = (p: string) => path.posix.isAbsolute(p) || /^[a-z]:\//i.test(p);
+  if (isAbsolute(value) && isAbsolute(root)) {
+    const prefix = root.endsWith("/") ? root : root + "/";
+    if (value.toLowerCase() === root.toLowerCase()) return ".";
+    if (value.toLowerCase().startsWith(prefix.toLowerCase())) return value.slice(prefix.length);
+  }
+  return value;
 }
 
-function dedupeResources(scopeKind: ScopeKind, resources: string[]): string[] {
+function foldResource(scopeKind: ScopeKind, resource: string, repoRoot?: string | null): string {
+  return canonicalResource(scopeKind, resource, repoRoot).toLowerCase();
+}
+
+function dedupeResources(scopeKind: ScopeKind, resources: string[], repoRoot?: string | null): string[] {
   const seen = new Set<string>();
   const out: string[] = [];
   for (const raw of resources) {
-    const norm = normalizeResource(scopeKind, raw);
+    const norm = canonicalResource(scopeKind, raw, repoRoot);
     if (!norm) continue;
     const key = norm.toLowerCase();
     if (seen.has(key)) continue;
@@ -300,7 +317,9 @@ function findOverlaps(
         continue;
       }
       const otherKind = row.scope_kind as ScopeKind;
-      if (resourcesOverlap(scopeKind, reqRes, otherKind, row.resource)) {
+      const compareRepo = repoRoot ?? row.repo_root;
+      if (resourcesOverlap(scopeKind, canonicalResource(scopeKind, reqRes, compareRepo),
+        otherKind, canonicalResource(otherKind, row.resource, compareRepo))) {
         conflicts.push({
           claimId: row.id,
           leaseId: row.lease_id ?? null,
@@ -320,28 +339,77 @@ function findOverlaps(
   return conflicts;
 }
 
-function findOwnMatchingClaim(
-  ownActive: RawWorkClaimRow[],
-  scopeKind: ScopeKind,
-  foldedRes: string,
-  project: string | null,
-  repoRoot: string | null,
-): RawWorkClaimRow | undefined {
-  const foldedRepo = repoRoot ? foldRepoRoot(repoRoot) : null;
-  const candidates = ownActive.filter(
-    (r) =>
-      r.scope_kind === scopeKind &&
-      foldResource(r.scope_kind as ScopeKind, r.resource) === foldedRes &&
-      scopesCanCollide(project, repoRoot, r.project, r.repo_root),
-  );
-  if (candidates.length <= 1) return candidates[0];
-  return (
-    candidates.find(
-      (r) =>
-        normalizeProject(r.project) === project &&
-        (r.repo_root ? foldRepoRoot(r.repo_root) : null) === foldedRepo,
-    ) ?? candidates[0]
-  );
+function sameScope(
+  row: RawWorkClaimRow, project: string | null, repoRoot: string | null,
+): boolean {
+  return normalizeProject(row.project) === project &&
+    (row.repo_root ? foldRepoRoot(row.repo_root) : null) === (repoRoot ? foldRepoRoot(repoRoot) : null);
+}
+
+function compatibleCommit(a: string | null, b: string | null): boolean {
+  return a === b || (a !== null && b !== null && (a.startsWith(b) || b.startsWith(a)));
+}
+
+// Persist the authenticated principal for newly created leases without changing
+// the SQLite schema. Agent IDs remain logical labels (shared API-key clients
+// are deliberately one principal). Legacy leases without a binding are usable
+// by existing callers; direct in-process store calls are trusted.
+const LEASE_OWNER_PREFIX = "collab:lease-owner:";
+
+function readLeaseOwners(db: DatabaseSync): Map<string, string> {
+  const rows = db.prepare("SELECT key, value FROM meta WHERE key LIKE ?")
+    .all(LEASE_OWNER_PREFIX + "%") as Array<{ key: string; value: string }>;
+  return new Map(rows.map((row) => [row.key.slice(LEASE_OWNER_PREFIX.length), row.value]));
+}
+
+function principalCanMutate(row: RawWorkClaimRow | WorkClaimRecord, owners: Map<string, string>, identity?: string): boolean {
+  if (identity === undefined) return true;
+  const leaseId = "lease_id" in row ? row.lease_id : row.leaseId;
+  const bound = leaseId && owners.get(leaseId);
+  return !bound || bound === identity;
+}
+
+function bindLeasePrincipal(db: DatabaseSync, leaseId: string, identity?: string): void {
+  if (identity === undefined) return;
+  db.prepare("INSERT OR IGNORE INTO meta(key,value) VALUES (?,?)")
+    .run(LEASE_OWNER_PREFIX + leaseId, identity);
+}
+
+function validateClaimRevisions(
+  rows: RawWorkClaimRow[], expectedRev?: number, expectedRevs?: ClaimRevision[],
+): void {
+  if (expectedRev !== undefined && expectedRevs !== undefined) {
+    throw new Error("Specify expectedRev or expectedRevs, not both.");
+  }
+  if (expectedRev === undefined && expectedRevs === undefined) return;
+  if (rows.length === 0) throw new Error("REV_CONFLICT: No active matching claims.");
+  const byId = expectedRevs === undefined ? undefined : new Map<string, number>();
+  for (const entry of expectedRevs ?? []) {
+    const id = entry.id.trim();
+    if (!id || byId!.has(id)) throw new Error("Invalid duplicate or empty expectedRevs claim ID.");
+    byId!.set(id, validateExpectedRev(entry.rev)!);
+  }
+  if (byId && byId.size !== rows.length) {
+    throw new Error("REV_CONFLICT: expectedRevs must cover exactly the claims being changed.");
+  }
+  for (const row of rows) {
+    const expected = byId ? byId.get(row.id) : expectedRev;
+    const actualRev = Number(row.rev ?? 1);
+    if (expected !== actualRev) {
+      throw new Error(`REV_CONFLICT: Expected rev ${expected ?? "missing"}, actual rev ${actualRev} (claim "${row.id}").`);
+    }
+  }
+}
+
+function activeRowsAt(db: DatabaseSync, nowIso: string): RawWorkClaimRow[] {
+  // A read must not advertise a surviving member of an expired/preempted
+  // atomic lease before the next write has pruned its other members.
+  return db.prepare(`SELECT c.* FROM work_claims c
+    WHERE c.status = 'active' AND c.expires_at > ?
+    AND (c.lease_id IS NULL OR NOT EXISTS (
+      SELECT 1 FROM work_claims sibling WHERE sibling.lease_id = c.lease_id
+      AND (sibling.status IN ('expired','preempted') OR (sibling.status = 'active' AND sibling.expires_at <= ?))
+    )) ORDER BY c.claimed_at DESC, c.rowid DESC`).all(nowIso, nowIso) as unknown as RawWorkClaimRow[];
 }
 
 interface ClaimInTxOptions {
@@ -354,6 +422,8 @@ interface ClaimInTxOptions {
   hasCommitShaArg: boolean;
   requestedLeaseId: string | null;
   expectedRev?: number;
+  expectedRevs?: ClaimRevision[];
+  authIdentity?: string;
   scopeKind: ScopeKind;
   normalizedResources: string[];
   guardedIntent: string;
@@ -377,156 +447,110 @@ interface ClaimInTxResult {
 function claimWorkInTx(db: DatabaseSync, opts: ClaimInTxOptions): ClaimInTxResult {
   const warnings: string[] = [];
   pruneExpiredClaims(db, opts.nowIso);
+  const owners = readLeaseOwners(db);
+  const active = activeRowsAt(db, opts.nowIso);
+  const owns = (row: RawWorkClaimRow) => row.agent_id === opts.agentId && principalCanMutate(row, owners, opts.authIdentity);
+  const ownActive = active.filter(owns);
+  const otherActive = active.filter((row) => !owns(row));
 
-  const otherActive = db
-    .prepare(
-      `SELECT * FROM work_claims
-       WHERE status = 'active' AND expires_at > ? AND agent_id != ?
-       ORDER BY claimed_at DESC`,
-    )
-    .all(opts.nowIso, opts.agentId) as unknown as RawWorkClaimRow[];
-
-  // Renew and release address the whole lease by ID, even across scopes.
-  if (opts.requestedLeaseId && otherActive.some((row) => row.lease_id === opts.requestedLeaseId)) {
-    throw new Error(`Work lease "${opts.requestedLeaseId}" is owned by another agent.`);
+  let project = opts.project;
+  let repoRoot = opts.repoRoot;
+  let commitSha = opts.commitSha;
+  let leaseId = opts.requestedLeaseId;
+  let members: RawWorkClaimRow[] = [];
+  if (leaseId) {
+    const history = db.prepare("SELECT * FROM work_claims WHERE lease_id = ?")
+      .all(leaseId) as unknown as RawWorkClaimRow[];
+    if (history.length === 0) throw new Error(`Work lease "${leaseId}" not found; omit leaseId for a new claim.`);
+    if (history.some((row) => !owns(row))) throw new Error(`Work lease "${leaseId}" is owned by another agent or authenticated principal.`);
+    members = ownActive.filter((row) => row.lease_id === leaseId);
+    if (members.length === 0) throw new Error(`Work lease "${leaseId}" is no longer active; omit leaseId for a new claim.`);
+    const first = members[0]!;
+    if (!opts.hasProjectArg) project = normalizeProject(first.project);
+    if (!opts.hasRepoRootArg) repoRoot = normalizeRepoRoot(first.repo_root);
+    if (!opts.hasCommitShaArg) commitSha = first.commit_sha;
+    if (members.some((row) => !sameScope(row, project, repoRoot) || !compatibleCommit(row.commit_sha, commitSha))) {
+      throw new Error("LEASE_SCOPE_MISMATCH: An active lease cannot change its project, repository or commit.");
+    }
+    commitSha = first.commit_sha;
   }
 
-  const conflicts = findOverlaps(
-    opts.scopeKind,
-    opts.normalizedResources,
-    otherActive,
-    opts.project,
-    opts.repoRoot,
-  );
+  // Repeated same-owner claims can extend a single existing lease, but they
+  // must never move a claim away from another lease or change its identity.
+  const normalizedResources = dedupeResources(opts.scopeKind, opts.normalizedResources, repoRoot);
+  const plan = normalizedResources.map((resource) => {
+    const candidates = ownActive.filter((row) =>
+      row.scope_kind === opts.scopeKind &&
+      foldResource(opts.scopeKind, row.resource, row.repo_root) === foldResource(opts.scopeKind, resource, repoRoot) &&
+      scopesCanCollide(project, repoRoot, row.project, row.repo_root));
+    if (candidates.some((row) => !sameScope(row, project, repoRoot))) {
+      throw new Error("LEASE_SCOPE_MISMATCH: Release the differently scoped claim before reclaiming it.");
+    }
+    if (candidates.length > 1 || candidates.some((row) => opts.hasCommitShaArg && !compatibleCommit(row.commit_sha, commitSha))) {
+      throw new Error("LEASE_SCOPE_MISMATCH: Release the previous claim before changing its commit.");
+    }
+    return { resource, existing: candidates[0] };
+  });
+  const matched = plan.flatMap((item) => item.existing ? [item.existing] : []);
+  const existingLeases = new Set(matched.map((row) => row.lease_id));
+  if (existingLeases.size > 1 || (leaseId && matched.some((row) => row.lease_id !== leaseId))) {
+    throw new Error("LEASE_CONFLICT: Cannot combine or transfer active claims between leases.");
+  }
+  if (!leaseId && matched.length) {
+    leaseId = matched[0]!.lease_id;
+    members = leaseId ? ownActive.filter((row) => row.lease_id === leaseId) : matched;
+    if (!opts.hasCommitShaArg) commitSha = matched[0]!.commit_sha;
+    if (members.some((row) => !sameScope(row, project, repoRoot) || !compatibleCommit(row.commit_sha, commitSha))) {
+      throw new Error("LEASE_SCOPE_MISMATCH: An active lease cannot change its project, repository or commit.");
+    }
+    commitSha = matched[0]!.commit_sha;
+  }
+  validateClaimRevisions(members, opts.expectedRev, opts.expectedRevs);
+
+  const conflicts = findOverlaps(opts.scopeKind, normalizedResources, otherActive, project, repoRoot);
   if (conflicts.length > 0 && !opts.force) {
     return { ok: false, leaseId: null, claims: [], conflicts, warnings };
   }
 
-  const ownActive = db
-    .prepare(
-      `SELECT * FROM work_claims
-       WHERE status = 'active' AND expires_at > ? AND agent_id = ?`,
-    )
-    .all(opts.nowIso, opts.agentId) as unknown as RawWorkClaimRow[];
-
-  const plan = opts.normalizedResources.map((resource) => ({
-    resource,
-    existing: findOwnMatchingClaim(
-      ownActive,
-      opts.scopeKind,
-      resource.toLowerCase(),
-      opts.project,
-      opts.repoRoot,
-    ),
-  }));
-
-  // Verify expectedRev across all matched existing claims BEFORE mutating any row
-  if (opts.expectedRev !== undefined) {
-    for (const item of plan) {
-      if (item.existing) {
-        const actualRev = Number(item.existing.rev ?? 1);
-        if (actualRev !== opts.expectedRev) {
-          throw new Error(
-            `REV_CONFLICT: Expected rev ${opts.expectedRev}, actual rev ${actualRev} (claim "${item.existing.id}").`,
-          );
-        }
-      }
-    }
-  }
-
+  // A forced preemption invalidates the entire conflicting lease; a worker
+  // must not renew only its surviving members and assume its original set held.
   if (conflicts.length > 0 && opts.force) {
-    const preemptIds = Array.from(new Set(conflicts.map((c) => c.claimId)));
-    const preemptStmt = db.prepare(
-      "UPDATE work_claims SET status = 'preempted', rev = rev + 1 WHERE id = ? AND status = 'active'",
-    );
-    for (const cid of preemptIds) {
-      preemptStmt.run(cid);
-    }
-    warnings.push(
-      `Preempted ${preemptIds.length} conflicting claim(s): ${preemptIds.join(", ")}.`,
-    );
+    const conflictingIds = new Set(conflicts.map((c) => c.claimId));
+    const conflictingLeases = new Set(conflicts.flatMap((c) => c.leaseId ? [c.leaseId] : []));
+    const preempt = active.filter((row) => conflictingIds.has(row.id) ||
+      (row.lease_id !== null && conflictingLeases.has(row.lease_id)));
+    const stmt = db.prepare("UPDATE work_claims SET status = 'preempted', rev = rev + 1 WHERE id = ? AND status = 'active'");
+    for (const row of preempt) stmt.run(row.id);
+    warnings.push(`Preempted ${preempt.length} claim(s) in conflicting atomic lease(s): ${preempt.map((row) => row.id).join(", ")}.`);
   }
 
-  // Assign a single shared leaseId across all resources in this atomic call
-  let leaseId = opts.requestedLeaseId;
-  if (!leaseId) {
-    const existingLeases = new Set<string>();
-    let allMatchedWithLease = plan.length > 0;
-    for (const item of plan) {
-      if (item.existing?.lease_id) {
-        existingLeases.add(item.existing.lease_id);
-      } else {
-        allMatchedWithLease = false;
-      }
-    }
-    if (allMatchedWithLease && existingLeases.size === 1) {
-      const only = existingLeases.values().next().value;
-      leaseId = only ?? `lse-${crypto.randomBytes(4).toString("hex")}`;
-    } else {
-      leaseId = `lse-${crypto.randomBytes(4).toString("hex")}`;
+  // IDs are never caller-minted or resurrected; use ample random entropy to
+  // avoid accidental reuse between independently running agent processes.
+  leaseId ??= `lse-${crypto.randomBytes(16).toString("hex")}`;
+  bindLeasePrincipal(db, leaseId, opts.authIdentity);
+  const update = db.prepare(`UPDATE work_claims SET expires_at = ?, intent = ?, lease_id = ?, rev = rev + 1
+    WHERE id = ? AND status = 'active' AND rev = ?`);
+  const claimed = new Set(matched.map((row) => row.id));
+  for (const row of members) {
+    // All active members share a deadline. Update requested intents only.
+    const rev = Number(row.rev ?? 1);
+    const intent = claimed.has(row.id) && opts.hasIntentArg ? opts.guardedIntent : row.intent;
+    if (Number(update.run(opts.expiresAt, intent, leaseId, row.id, rev).changes) !== 1) {
+      throw new Error(`REV_CONFLICT: Concurrent modification on claim "${row.id}".`);
     }
   }
-
-  const renewStmt = db.prepare(
-    `UPDATE work_claims
-     SET expires_at = ?, intent = ?, project = ?, repo_root = ?, commit_sha = ?, lease_id = ?, rev = rev + 1
-     WHERE id = ? AND status = 'active' AND rev = ?`,
-  );
-  const insertStmt = db.prepare(
-    `INSERT INTO work_claims (
-      id, agent_id, project, scope_kind, resource, intent, status, claimed_at, expires_at,
-      lease_id, repo_root, commit_sha, rev
-    ) VALUES (?, ?, ?, ?, ?, ?, 'active', ?, ?, ?, ?, ?, 1)`,
-  );
-  const fetchById = db.prepare("SELECT * FROM work_claims WHERE id = ? LIMIT 1");
-
-  const resultingClaims: WorkClaimRecord[] = [];
-  for (const { resource, existing } of plan) {
-    let claimId: string;
-    if (existing) {
-      const actualRev = Number(existing.rev ?? 1);
-      const nextIntent = opts.hasIntentArg ? opts.guardedIntent : existing.intent;
-      const nextProject = opts.hasProjectArg ? opts.project : existing.project;
-      const nextRepoRoot = opts.hasRepoRootArg ? opts.repoRoot : existing.repo_root;
-      const nextCommitSha = opts.hasCommitShaArg ? opts.commitSha : existing.commit_sha;
-      const info = renewStmt.run(
-        opts.expiresAt,
-        nextIntent,
-        nextProject,
-        nextRepoRoot,
-        nextCommitSha,
-        leaseId,
-        existing.id,
-        actualRev,
-      );
-      if (Number(info.changes ?? 0) !== 1) {
-        throw new Error(
-          `REV_CONFLICT: Concurrent modification on claim "${existing.id}" (expected rev ${actualRev}).`,
-        );
-      }
-      claimId = existing.id;
-    } else {
-      claimId = `clm-${crypto.randomBytes(4).toString("hex")}`;
-      insertStmt.run(
-        claimId,
-        opts.agentId,
-        opts.project,
-        opts.scopeKind,
-        resource,
-        opts.guardedIntent,
-        opts.nowIso,
-        opts.expiresAt,
-        leaseId,
-        opts.repoRoot,
-        opts.commitSha,
-      );
-    }
-
-    const row = fetchById.get(claimId) as unknown as RawWorkClaimRow;
-    resultingClaims.push(mapWorkClaimRow(row));
+  const insert = db.prepare(`INSERT INTO work_claims (
+    id, agent_id, project, scope_kind, resource, intent, status, claimed_at, expires_at,
+    lease_id, repo_root, commit_sha, rev
+  ) VALUES (?, ?, ?, ?, ?, ?, 'active', ?, ?, ?, ?, ?, 1)`);
+  for (const item of plan) {
+    if (item.existing) continue;
+    insert.run(`clm-${crypto.randomBytes(16).toString("hex")}`, opts.agentId, project, opts.scopeKind,
+      item.resource, opts.guardedIntent, opts.nowIso, opts.expiresAt, leaseId, repoRoot, commitSha);
   }
-
-  return { ok: true, leaseId, claims: resultingClaims, conflicts: [], warnings };
+  const rows = db.prepare("SELECT * FROM work_claims WHERE lease_id = ? AND status = 'active' ORDER BY claimed_at, rowid")
+    .all(leaseId) as unknown as RawWorkClaimRow[];
+  return { ok: true, leaseId, claims: rows.map(mapWorkClaimRow), conflicts: [], warnings };
 }
 
 // ── Resource Normalization & Overlap Detection ───────────────────────────────
@@ -534,6 +558,7 @@ function claimWorkInTx(db: DatabaseSync, opts: ClaimInTxOptions): ClaimInTxResul
 export function normalizeResource(scopeKind: ScopeKind, resource: string): string {
   let s = resource.trim();
   if (!s) return "";
+  if (/[\x00-\x1f\x7f]/.test(s)) throw new Error("Resource names must not contain control characters.");
   if (isPathScope(scopeKind)) {
     s = path.posix.normalize(s.replace(/\\/g, "/"));
     if (s.length > 1) {
@@ -571,11 +596,11 @@ export function pruneExpiredClaims(
   db: DatabaseSync,
   nowIso = new Date().toISOString(),
 ): number {
-  const res = db
-    .prepare(
-      "UPDATE work_claims SET status = 'expired' WHERE status = 'active' AND expires_at <= ?",
-    )
-    .run(nowIso);
+  const res = db.prepare(`UPDATE work_claims SET status = 'expired', rev = rev + 1
+    WHERE status = 'active' AND (expires_at <= ? OR (lease_id IS NOT NULL AND lease_id IN (
+      SELECT lease_id FROM work_claims WHERE lease_id IS NOT NULL
+      AND (status IN ('expired','preempted') OR (status = 'active' AND expires_at <= ?))
+    )))`).run(nowIso, nowIso);
   return Number(res.changes ?? 0);
 }
 
@@ -589,6 +614,8 @@ export function claimWork(
     commitSha?: string;
     leaseId?: string;
     expectedRev?: number;
+    expectedRevs?: ClaimRevision[];
+    authIdentity?: string;
     scopeKind?: ScopeKind;
     resources: string[];
     intent?: string;
@@ -628,12 +655,12 @@ export function claimWork(
   }
 
   const ttlMinutes = clampTtlMinutes(opts.ttlMinutes);
-  const nowMs = Date.now();
-  const nowIso = new Date(nowMs).toISOString();
-  const expiresAt = new Date(nowMs + ttlMinutes * 60_000).toISOString();
-
-  const txResult = vdb.withTransaction(() =>
-    claimWorkInTx(vdb.db, {
+  const txResult = vdb.withTransaction(() => {
+    // Sample time after acquiring the write lock (and on every lock retry).
+    const nowMs = Date.now();
+    const nowIso = new Date(nowMs).toISOString();
+    const expiresAt = new Date(nowMs + ttlMinutes * 60_000).toISOString();
+    return claimWorkInTx(vdb.db, {
       agentId,
       project,
       hasProjectArg: opts.project !== undefined,
@@ -643,6 +670,8 @@ export function claimWork(
       hasCommitShaArg: opts.commitSha !== undefined,
       requestedLeaseId,
       expectedRev,
+      expectedRevs: opts.expectedRevs,
+      authIdentity: opts.authIdentity,
       scopeKind,
       normalizedResources,
       guardedIntent,
@@ -650,8 +679,8 @@ export function claimWork(
       nowIso,
       expiresAt,
       force: Boolean(opts.force),
-    }),
-  );
+    });
+  });
 
   const allWarnings = [...warnings, ...txResult.warnings];
   if (!txResult.ok) {
@@ -678,6 +707,7 @@ export function checkConflicts(
   db: DatabaseSync,
   opts: {
     agentId: string;
+    authIdentity?: string;
     project?: string;
     repoRoot?: string;
     scopeKind?: ScopeKind;
@@ -694,13 +724,9 @@ export function checkConflicts(
   const repoRoot = normalizeRepoRoot(opts.repoRoot);
   const nowIso = new Date().toISOString();
   const agentId = opts.agentId.trim();
-  const otherActive = db
-    .prepare(
-      `SELECT * FROM work_claims
-       WHERE status = 'active' AND expires_at > ? AND agent_id != ?
-       ORDER BY claimed_at DESC`,
-    )
-    .all(nowIso, agentId) as unknown as RawWorkClaimRow[];
+  const owners = readLeaseOwners(db);
+  const otherActive = activeRowsAt(db, nowIso).filter((row) =>
+    row.agent_id !== agentId || !principalCanMutate(row, owners, opts.authIdentity));
 
   const conflicts = findOverlaps(
     scopeKind,
@@ -719,6 +745,8 @@ export function renewClaim(
     leaseId?: string;
     agentId?: string;
     expectedRev?: number;
+    expectedRevs?: ClaimRevision[];
+    authIdentity?: string;
     ttlMinutes?: number;
   },
 ): RenewClaimResult {
@@ -731,12 +759,12 @@ export function renewClaim(
   const expectedAgent = opts.agentId?.trim();
   const expectedRev = validateExpectedRev(opts.expectedRev);
   const ttlMinutes = clampTtlMinutes(opts.ttlMinutes);
-  const nowMs = Date.now();
-  const nowIso = new Date(nowMs).toISOString();
-  const nextExpiresAt = new Date(nowMs + ttlMinutes * 60_000).toISOString();
-
   return vdb.withTransaction(() => {
+    const nowMs = Date.now();
+    const nowIso = new Date(nowMs).toISOString();
+    const nextExpiresAt = new Date(nowMs + ttlMinutes * 60_000).toISOString();
     pruneExpiredClaims(vdb.db, nowIso);
+    const owners = readLeaseOwners(vdb.db);
 
     let targets: RawWorkClaimRow[];
     if (id) {
@@ -771,18 +799,12 @@ export function renewClaim(
     }
 
     for (const row of targets) {
-      if (expectedAgent && row.agent_id !== expectedAgent) {
-        throw new Error(
-          `Work claim "${row.id}" is owned by "${row.agent_id}", not "${expectedAgent}".`,
-        );
-      }
-      const actualRev = Number(row.rev ?? 1);
-      if (expectedRev !== undefined && actualRev !== expectedRev) {
-        throw new Error(
-          `REV_CONFLICT: Expected rev ${expectedRev}, actual rev ${actualRev} (claim "${row.id}").`,
-        );
+      if ((expectedAgent && row.agent_id !== expectedAgent) ||
+          !principalCanMutate(row, owners, opts.authIdentity)) {
+        throw new Error(`Work claim "${row.id}" is owned by another agent or authenticated principal.`);
       }
     }
+    validateClaimRevisions(targets, expectedRev, opts.expectedRevs);
 
     const updateStmt = vdb.db.prepare(
       "UPDATE work_claims SET expires_at = ?, rev = rev + 1 WHERE id = ? AND status = 'active' AND rev = ?",
@@ -822,6 +844,8 @@ export function releaseClaim(
     project?: string;
     repoRoot?: string;
     expectedRev?: number;
+    expectedRevs?: ClaimRevision[];
+    authIdentity?: string;
   },
 ): ReleaseClaimResult {
   const id = opts.id?.trim();
@@ -844,9 +868,10 @@ export function releaseClaim(
     );
   }
 
-  const nowIso = new Date().toISOString();
   const txRes = vdb.withTransaction(() => {
+    const nowIso = new Date().toISOString();
     pruneExpiredClaims(vdb.db, nowIso);
+    const owners = readLeaseOwners(vdb.db);
 
     const clauses: string[] = ["status = 'active'"];
     const params: string[] = [];
@@ -881,41 +906,37 @@ export function releaseClaim(
     const matched = resources.length > 0
       ? candidates.filter((row) => {
           const kind = row.scope_kind as ScopeKind;
-          const target = foldResource(kind, row.resource);
-          return resources.some((resource) => target === foldResource(kind, resource));
+          const target = foldResource(kind, row.resource, row.repo_root);
+          return resources.some((resource) => target === foldResource(kind, resource, row.repo_root));
         })
       : candidates;
 
-    if (expectedRev !== undefined) {
-      for (const row of matched) {
-        const actualRev = Number(row.rev ?? 1);
-        if (actualRev !== expectedRev) {
-          throw new Error(
-            `REV_CONFLICT: Expected rev ${expectedRev}, actual rev ${actualRev} (claim "${row.id}").`,
-          );
-        }
+    for (const row of matched) {
+      if (!principalCanMutate(row, owners, opts.authIdentity)) {
+        throw new Error(`Work claim "${row.id}" is owned by another authenticated principal.`);
       }
     }
+    validateClaimRevisions(matched, expectedRev, opts.expectedRevs);
 
     const releaseStmt = vdb.db.prepare(
       "UPDATE work_claims SET status = 'released', rev = rev + 1 WHERE id = ? AND status = 'active' AND rev = ?",
     );
     const releasedIds: string[] = [];
     const leaseSet = new Set<string>();
-    let rev: number | null = null;
+    const releasedRevs = new Set<number>();
     for (const row of matched) {
       const actualRev = Number(row.rev ?? 1);
       const res = releaseStmt.run(row.id, actualRev);
       if (Number(res.changes ?? 0) > 0) {
         releasedIds.push(row.id);
         if (row.lease_id) leaseSet.add(row.lease_id);
-        rev = actualRev + 1;
+        releasedRevs.add(actualRev + 1);
       }
     }
     return {
       ids: releasedIds,
       leaseIds: Array.from(leaseSet),
-      rev,
+      rev: releasedRevs.size === 1 ? releasedRevs.values().next().value ?? null : null,
     };
   });
 
@@ -934,41 +955,16 @@ export function listActiveClaims(
   db: DatabaseSync,
   opts?: { project?: string; agentId?: string; leaseId?: string; repoRoot?: string },
 ): WorkClaimRecord[] {
-  const nowIso = new Date().toISOString();
-  const clauses: string[] = ["status = 'active'", "expires_at > ?"];
-  const params: string[] = [nowIso];
-
   const project = normalizeProject(opts?.project);
-  if (project) {
-    clauses.push("project = ?");
-    params.push(project);
-  }
-  if (opts?.agentId?.trim()) {
-    clauses.push("agent_id = ?");
-    params.push(opts.agentId.trim());
-  }
-  if (opts?.leaseId?.trim()) {
-    clauses.push("lease_id = ?");
-    params.push(opts.leaseId.trim());
-  }
-
-  let rows = db
-    .prepare(
-      `SELECT * FROM work_claims
-       WHERE ${clauses.join(" AND ")}
-       ORDER BY claimed_at DESC, rowid DESC`,
-    )
-    .all(...params) as unknown as RawWorkClaimRow[];
-
   const repoRoot = normalizeRepoRoot(opts?.repoRoot);
-  if (repoRoot) {
-    const targetRepo = foldRepoRoot(repoRoot);
-    rows = rows.filter(
-      (r) => r.repo_root !== null && foldRepoRoot(r.repo_root) === targetRepo,
-    );
-  }
-
-  return rows.map(mapWorkClaimRow);
+  const targetRepo = repoRoot ? foldRepoRoot(repoRoot) : null;
+  const agentId = opts?.agentId?.trim();
+  const leaseId = opts?.leaseId?.trim();
+  return activeRowsAt(db, new Date().toISOString())
+    .filter((row) => (!project || normalizeProject(row.project) === project) &&
+      (!agentId || row.agent_id === agentId) && (!leaseId || row.lease_id === leaseId) &&
+      (!targetRepo || (row.repo_root !== null && foldRepoRoot(row.repo_root) === targetRepo)))
+    .map(mapWorkClaimRow);
 }
 
 // ── Agent Handoffs ───────────────────────────────────────────────────────────
@@ -988,6 +984,9 @@ export function createHandoff(
     blockers?: string[];
     releaseClaims?: boolean;
     leaseId?: string;
+    authIdentity?: string;
+    expectedRev?: number;
+    expectedRevs?: ClaimRevision[];
     secretPolicy?: SecretPolicy;
   },
 ): CreateHandoffResult {
@@ -1032,60 +1031,75 @@ export function createHandoff(
   }
 
   const toAgent = opts.toAgent?.trim() || "any";
-  const files = dedupeResources("file", opts.files ?? []);
-  const id = `ho-${crypto.randomBytes(4).toString("hex")}`;
-  const nowIso = new Date().toISOString();
-
+  const files = dedupeResources("file", opts.files ?? [], repoRoot);
+  const id = `ho-${crypto.randomBytes(16).toString("hex")}`;
+  const expectedRev = validateExpectedRev(opts.expectedRev);
+  if (!opts.releaseClaims && (expectedRev !== undefined || opts.expectedRevs !== undefined)) {
+    throw new Error("Handoff revision checks require releaseClaims=true.");
+  }
   const { handoff, releasedClaimIds } = vdb.withTransaction(() => {
-    vdb.db
-      .prepare(
-        `INSERT INTO handoffs (
-          id, project, from_agent, to_agent, status, summary,
-          files_json, next_actions_json, blockers_json, created_at, accepted_at,
-          repo_root, commit_sha, rev
-        ) VALUES (?, ?, ?, ?, 'open', ?, ?, ?, ?, ?, NULL, ?, ?, 1)`,
-      )
-      .run(
-        id,
-        project,
-        fromAgent,
-        toAgent,
-        guardedSummary.content,
-        JSON.stringify(files),
-        JSON.stringify(nextActions),
-        JSON.stringify(blockers),
-        nowIso,
-        repoRoot,
-        commitSha,
-      );
-
+    const nowIso = new Date().toISOString();
+    let handoffProject = project;
+    let handoffRepo = repoRoot;
+    let handoffCommit = commitSha;
+    let handoffFiles = files;
     const released: string[] = [];
     if (opts.releaseClaims) {
       pruneExpiredClaims(vdb.db, nowIso);
-      const activeRows = listActiveClaims(vdb.db, {
-        agentId: fromAgent,
-        leaseId: releaseLeaseId ?? undefined,
-        project: opts.project,
-        repoRoot: opts.repoRoot,
-      });
+      const activeRows = activeRowsAt(vdb.db, nowIso).filter((row) =>
+        row.agent_id === fromAgent && (!releaseLeaseId || row.lease_id === releaseLeaseId) &&
+        (!project || normalizeProject(row.project) === project) &&
+        (!repoRoot || (row.repo_root !== null && foldRepoRoot(row.repo_root) === foldRepoRoot(repoRoot))));
+      if (releaseLeaseId && activeRows.length === 0) {
+        throw new Error(`Work lease "${releaseLeaseId}" not found, inactive, outside handoff scope, or owned by another agent.`);
+      }
+      // A lease-bound handoff must not silently lose scope when callers omit
+      // optional fields. An explicitly supplied commit can name the result
+      // commit rather than the original leased base.
+      if (releaseLeaseId && activeRows.length > 0) {
+        const first = activeRows[0]!;
+        handoffProject = project ?? normalizeProject(first.project);
+        handoffRepo = repoRoot ?? normalizeRepoRoot(first.repo_root);
+        handoffCommit = commitSha ?? first.commit_sha;
+        if (activeRows.some((row) => !sameScope(row, handoffProject, handoffRepo))) {
+          throw new Error("LEASE_SCOPE_MISMATCH: Ambiguous handoff lease scope.");
+        }
+        handoffFiles = dedupeResources("file", opts.files ?? activeRows
+          .filter((row) => row.scope_kind === "file")
+          .map((row) => row.resource).sort(), handoffRepo);
+      }
       // An explicit lease transfers the whole scoped lease. Otherwise a file
       // handoff must leave the sender's other files and tasks alone.
-      const fileFilter = !releaseLeaseId && files.length > 0
-        ? new Set(files.map((file) => foldResource("file", file)))
-        : null;
+      const fileFilter = !releaseLeaseId && files.length > 0 ? files : null;
+      const matched = activeRows.filter((row) => !fileFilter ||
+        (row.scope_kind === "file" && fileFilter.some((file) =>
+          foldResource("file", file, row.repo_root) === foldResource("file", row.resource, row.repo_root))));
+      const owners = readLeaseOwners(vdb.db);
+      for (const row of matched) {
+        if (!principalCanMutate(row, owners, opts.authIdentity)) {
+          throw new Error(`Work claim "${row.id}" is owned by another authenticated principal.`);
+        }
+      }
+      validateClaimRevisions(matched, expectedRev, opts.expectedRevs);
       const releaseStmt = vdb.db.prepare(
         "UPDATE work_claims SET status = 'released', rev = rev + 1 WHERE id = ? AND status = 'active'",
       );
-      for (const row of activeRows) {
-        if (fileFilter && (row.scopeKind !== "file" || !fileFilter.has(foldResource("file", row.resource)))) {
-          continue;
+      for (const row of matched) {
+        if (Number(releaseStmt.run(row.id).changes) !== 1) {
+          throw new Error(`REV_CONFLICT: Concurrent modification on claim "${row.id}".`);
         }
-        const res = releaseStmt.run(row.id);
-        if (Number(res.changes ?? 0) > 0) {
-          released.push(row.id);
-        }
+        released.push(row.id);
       }
     }
+
+    vdb.db.prepare(`INSERT INTO handoffs (
+      id, project, from_agent, to_agent, status, summary,
+      files_json, next_actions_json, blockers_json, created_at, accepted_at,
+      repo_root, commit_sha, rev
+    ) VALUES (?, ?, ?, ?, 'open', ?, ?, ?, ?, ?, NULL, ?, ?, 1)`)
+      .run(id, handoffProject, fromAgent, toAgent, guardedSummary.content,
+        JSON.stringify(handoffFiles), JSON.stringify(nextActions), JSON.stringify(blockers),
+        nowIso, handoffRepo, handoffCommit);
 
     const inserted = vdb.db
       .prepare("SELECT * FROM handoffs WHERE id = ? LIMIT 1")
@@ -1104,6 +1118,7 @@ export function acceptHandoff(
   opts: {
     id: string;
     agentId: string;
+    authIdentity?: string;
     expectedRev?: number;
     expectedCommitSha?: string;
     claimFiles?: boolean;
@@ -1125,11 +1140,10 @@ export function acceptHandoff(
     "expectedCommitSha",
   );
   const ttlMinutes = clampTtlMinutes(opts.ttlMinutes);
-  const nowMs = Date.now();
-  const nowIso = new Date(nowMs).toISOString();
-  const expiresAt = new Date(nowMs + ttlMinutes * 60_000).toISOString();
-
   const txResult = vdb.withTransaction<AcceptHandoffResult>(() => {
+    const nowMs = Date.now();
+    const nowIso = new Date(nowMs).toISOString();
+    const expiresAt = new Date(nowMs + ttlMinutes * 60_000).toISOString();
     const existing = vdb.db
       .prepare("SELECT * FROM handoffs WHERE id = ? LIMIT 1")
       .get(id) as RawHandoffRow | undefined;
@@ -1178,6 +1192,7 @@ export function acceptHandoff(
     if (opts.claimFiles && handoffFiles.length > 0) {
       const claimRes = claimWorkInTx(vdb.db, {
         agentId,
+        authIdentity: opts.authIdentity,
         project: normalizeProject(existing.project),
         hasProjectArg: existing.project !== null,
         repoRoot: normalizeRepoRoot(existing.repo_root),
@@ -1310,7 +1325,10 @@ export function getCollabSummary(db: DatabaseSync): CollabSummary {
 export function syncCollabMarkdown(db: DatabaseSync, vaultRoot: string): void {
   if (!vaultRoot || !fs.existsSync(vaultRoot)) return;
 
+  let locked = false;
   try {
+    db.exec("BEGIN IMMEDIATE");
+    locked = true;
     const claims = listActiveClaims(db);
     const openHandoffs = listHandoffs(db, { status: "open", limit: 50 });
     const nowIso = new Date().toISOString();
@@ -1388,7 +1406,10 @@ export function syncCollabMarkdown(db: DatabaseSync, vaultRoot: string): void {
     ].join("\n");
 
     atomicWriteFileSync(path.join(vaultRoot, "00_INDEX", "COLLAB.md"), md);
+    db.exec("COMMIT");
+    locked = false;
   } catch {
-    // Non-fatal: SQLite state is already committed
+    if (locked) try { db.exec("ROLLBACK"); } catch { /* best effort */ }
+    // Non-fatal: the authoritative SQLite state is already committed.
   }
 }

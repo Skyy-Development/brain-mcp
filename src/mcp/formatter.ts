@@ -22,6 +22,9 @@ export function formatGraphCompact(g: GraphNeighborhood): string {
   const lines: string[] = [
     `${prefix}GRAPH ${scope} | nodes:${g.nodes.length} | edges:${g.edges.length} | dangling:${g.danglingLinks.length}`,
   ];
+  if (g.truncated) {
+    lines.push(`STOP: ${g.stopReasons.join(", ")} | nodes:${g.nodes.length}/${g.limits.maxNodes} | edges evaluated:${g.edgesEvaluated}/${g.limits.maxEdgesVisited}`);
+  }
 
   if (g.nodes.length > 0) {
     lines.push("NODES:");
