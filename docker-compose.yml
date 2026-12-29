@@ -1,0 +1,89 @@
+services:
+  ai-brain-vault:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: ai-brain-vault:latest
+    container_name: ai-brain-vault
+    restart: unless-stopped
+    init: true
+    stop_grace_period: 10s
+    env_file:
+      - path: .env
+        required: false
+    ports:
+      - "${VAULT_BIND_ADDR:-127.0.0.1}:${VAULT_HTTP_PORT:-4173}:${VAULT_HTTP_PORT:-4173}"
+    environment:
+      VAULT_ROOT: /data/vault
+      VAULT_HTTP_HOST: 0.0.0.0
+      VAULT_HTTP_PORT: ${VAULT_HTTP_PORT:-4173}
+      # Static Bearer key (Antigravity / Claude Code / Cursor / Web Studio)
+      VAULT_API_KEY: ${VAULT_API_KEY:-}
+      # OAuth 2.1 for ChatGPT Cloud (requires public HTTPS URL)
+      VAULT_PUBLIC_URL: ${VAULT_PUBLIC_URL:-}
+      VAULT_ADMIN_PASSWORD: ${VAULT_ADMIN_PASSWORD:-}
+      VAULT_OAUTH_SECRET: ${VAULT_OAUTH_SECRET:-}
+      # Direct GitHub API sync for private repos (fine-grained PAT with Contents: Read)
+      GITHUB_TOKEN: ${GITHUB_TOKEN:-}
+      VAULT_GITHUB_TOKEN: ${VAULT_GITHUB_TOKEN:-}
+      GITHUB_API_URL: ${GITHUB_API_URL:-}
+      # "none" (fast zero-AI FTS5+Graph) or "onnx" (local semantic MiniLM)
+      VAULT_EMBEDDINGS: ${VAULT_EMBEDDINGS:-none}
+      VAULT_WATCH: ${VAULT_WATCH:-true}
+    volumes:
+      # Named volume avoids Linux host UID permission issues out of the box.
+      # To share a host folder with Obsidian instead, replace with: ./vault:/data/vault
+      - vault_data:/data/vault
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "node",
+          "-e",
+          "const p=process.env.VAULT_HTTP_PORT||4173;fetch('http://127.0.0.1:'+p+'/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))",
+        ]
+      interval: 30s
+      timeout: 5s
+      start_period: 15s
+      retries: 3
+
+  # Optional auto-HTTPS reverse proxy (Let's Encrypt) for VPS with a domain:
+  #   docker compose --profile tls up -d --build
+  caddy:
+    image: caddy:2-alpine
+    container_name: ai-brain-caddy
+    profiles: ["tls"]
+    restart: unless-stopped
+    depends_on:
+      ai-brain-vault:
+        condition: service_healthy
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    environment:
+      VAULT_DOMAIN: ${VAULT_DOMAIN:-vault.example.com}
+      VAULT_HTTP_PORT: ${VAULT_HTTP_PORT:-4173}
+    volumes:
+      - ./deploy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+
+  # Optional zero-open-ports HTTPS tunnel for ChatGPT Cloud via Cloudflare Tunnel:
+  #   docker compose --profile tunnel up -d --build
+  cloudflared:
+    image: cloudflare/cloudflared:latest
+    container_name: ai-brain-tunnel
+    profiles: ["tunnel"]
+    restart: unless-stopped
+    depends_on:
+      ai-brain-vault:
+        condition: service_healthy
+    command: tunnel --no-autoupdate run
+    environment:
+      TUNNEL_TOKEN: ${CLOUDFLARE_TUNNEL_TOKEN:-}
+
+volumes:
+  vault_data:
+  caddy_data:
+  caddy_config:

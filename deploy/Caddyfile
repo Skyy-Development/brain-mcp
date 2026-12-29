@@ -1,0 +1,17 @@
+{$VAULT_DOMAIN} {
+	encode zstd gzip
+
+	# Keep live 3D Brain SSE events unbuffered for real-time agent gaze & crawl streams
+	handle /api/events* {
+		reverse_proxy ai-brain-vault:{$VAULT_HTTP_PORT:4173} {
+			flush_interval -1
+			header_up X-Forwarded-Proto {scheme}
+		}
+	}
+
+	handle {
+		reverse_proxy ai-brain-vault:{$VAULT_HTTP_PORT:4173} {
+			header_up X-Forwarded-Proto {scheme}
+		}
+	}
+}
