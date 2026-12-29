@@ -5,7 +5,7 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { estimateTokens } from "../src/core/tokens.js";
 import { startHttpMcpServer } from "../src/mcp/http.js";
 import { createVaultMcpServer } from "../src/mcp/server.js";
@@ -23,6 +23,7 @@ function makeTempVault(): VaultEngine {
 }
 
 afterEach(() => {
+  vi.unstubAllEnvs();
   while (tempDirs.length > 0) {
     const dir = tempDirs.pop()!;
     try {
@@ -33,8 +34,28 @@ afterEach(() => {
   }
 });
 
+async function discoverTools(client: Client) {
+  const first = await client.listTools();
+  expect(first.tools.map((tool) => tool.name)).toEqual([
+    "vault_brief", "vault_search", "vault_read", "vault_write",
+    "vault_patch", "vault_graph", "vault_maintain",
+  ]);
+  expect(first.nextCursor).toBeTruthy();
+
+  // An extended tool must still work before its schema has been requested.
+  const direct = await client.callTool({ name: "vault_task", arguments: { action: "next" } });
+  expect(direct.isError).not.toBe(true);
+  expect(direct.content).toMatchObject([{ type: "text", text: expect.stringContaining("NEXT_TASKS") }]);
+
+  const next = await client.listTools({ cursor: first.nextCursor });
+  expect(next.tools).toHaveLength(18);
+  expect(next.nextCursor).toBeUndefined();
+  return [...first.tools, ...next.tools];
+}
+
 describe("MCP Protocol Surface (Tools, Resources, Prompts)", () => {
-  it("exposes exactly 7 lean tools within strict schema token budget and completes full tool/resource/prompt loop", async () => {
+  it("pages 7 core and 18 extended tools within the combined schema budget and completes the MCP loop", async () => {
+    vi.stubEnv("VAULT_TOOL_PROFILE", undefined);
     const engine = makeTempVault();
     const server = createVaultMcpServer(engine);
     const client = new Client({ name: "test-agent", version: "1.0.0" });
@@ -43,7 +64,10 @@ describe("MCP Protocol Surface (Tools, Resources, Prompts)", () => {
     await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
 
     try {
-      const { tools } = await client.listTools();
+      const tools = await discoverTools(client);
+      await expect(client.listTools({ cursor: "unknown" })).rejects.toMatchObject({ code: -32602 });
+      const invalid = await client.callTool({ name: "vault_task", arguments: { action: "invalid" } });
+      expect(invalid.isError).toBe(true);
       expect(tools.map((t) => t.name).sort()).toEqual([
         "vault_brief",
         "vault_checkpoint",
@@ -182,6 +206,9 @@ describe("MCP Protocol Surface (Tools, Resources, Prompts)", () => {
         arguments: { action: "pin", id: "con-sqlite-wal-indexing", reason: "core architecture" },
       });
       expect(pinRes.isError).not.toBe(true);
+      expect(pinRes.structuredContent).toMatchObject({
+        status: "ok", provenance: { tool: "vault_pin" }, data: { action: "pin", noteId: "con-sqlite-wal-indexing" },
+      });
 
       const stashRes = await client.callTool({
         name: "vault_stash",
@@ -194,17 +221,28 @@ describe("MCP Protocol Surface (Tools, Resources, Prompts)", () => {
       });
       expect((stashRes.content as Array<{ text: string }>)[0]!.text).toContain("STASHED [art-");
 
+      expect(stashRes.structuredContent).toMatchObject({ data: { kind: "trace", lineCount: 3 } });
+      expect(JSON.stringify(stashRes.structuredContent)).not.toContain("ECONNRESET");
+
       const diffHist = await client.callTool({
         name: "vault_diff",
         arguments: { action: "history", id: "con-sqlite-wal-indexing" },
       });
       expect((diffHist.content as Array<{ text: string }>)[0]!.text).toContain("r1");
 
+      expect(diffHist.structuredContent).toMatchObject({
+        data: { currentRev: 1, total: 1, items: [{ rev: 1 }] }, truncated: false,
+      });
+
       const projView = await client.callTool({
         name: "vault_projects",
         arguments: { view: "projects" },
       });
       expect((projView.content as Array<{ text: string }>)[0]!.text).toContain("ai-brain");
+
+      expect(projView.structuredContent).toMatchObject({
+        data: { view: "projects", total: 1, items: [{ project: "ai-brain", openTasks: 1 }] },
+      });
 
       // Cognitive evolution: co-activating two unlinked notes wires a Hebbian synapse, then Sleep Consolidation bumps generation
       await client.callTool({
@@ -247,6 +285,81 @@ describe("MCP Protocol Surface (Tools, Resources, Prompts)", () => {
     } finally {
       await client.close();
       await server.close();
+      engine.close();
+    }
+  });
+
+  it("returns bounded timeline and graph references without copying note bodies", async () => {
+    const engine = makeTempVault();
+    engine.config.autoRegenIndex = false;
+    const server = createVaultMcpServer(engine);
+    const client = new Client({ name: "structured-test", version: "1.0.0" });
+    const [ct, st] = InMemoryTransport.createLinkedPair();
+    try {
+      await Promise.all([server.connect(st), client.connect(ct)]);
+      const create = (title: string) => engine.write({
+        title, project: "tools", tags: ["redwood"], type: "decision", body: "## Plan\nLeave this text in Markdown.", force: true,
+      }).id;
+      const one = create("One");
+      const two = create("Two");
+      const timeline = await client.callTool({
+        name: "vault_timeline", arguments: { project: "tools", type: "decision", limit: 1 },
+      });
+      expect(timeline.structuredContent).toMatchObject({
+        status: "ok", truncated: true, data: { total: 2, items: [{ kind: "note", project: "tools" }] },
+      });
+      const pathRequest = { name: "vault_path", arguments: { from_id: one, to_id: two } };
+      expect((await client.callTool(pathRequest)).structuredContent).toMatchObject({
+        status: "no_match", data: { found: false, hops: null, steps: [] },
+      });
+      const related = await client.callTool({
+        name: "vault_related", arguments: { id: one, auto_link: true, limit: 1 },
+      });
+      expect(related.structuredContent).toMatchObject({
+        data: { anchorId: one, items: [{ id: two }], autoLinked: { ids: [two], rev: 2 } },
+      });
+      expect((await client.callTool(pathRequest)).structuredContent).toMatchObject({
+        status: "ok", data: { found: true, hops: 1, steps: [{ fromId: one, toId: two }] },
+      });
+      const preview = await client.callTool({
+        name: "vault_merge", arguments: { source_id: two, target_id: one, dry_run: true },
+      });
+      expect(preview.structuredContent).toMatchObject({
+        data: { dryRun: true, sourceId: two, targetId: one, sourceRev: 1, targetRev: 2 },
+      });
+      for (const res of [timeline, related, preview]) {
+        expect(JSON.stringify(res.structuredContent)).not.toContain("Leave this text");
+      }
+    } finally {
+      await client.close();
+      await server.close();
+      engine.close();
+    }
+  });
+
+  it("retains the same SDK schemas in a single page for the full profile", async () => {
+    const engine = makeTempVault();
+    const list = async (profile: string | undefined) => {
+      vi.stubEnv("VAULT_TOOL_PROFILE", profile);
+      const server = createVaultMcpServer(engine);
+      const client = new Client({ name: "profile-test", version: "1.0.0" });
+      const [ct, st] = InMemoryTransport.createLinkedPair();
+      try {
+        await Promise.all([server.connect(st), client.connect(ct)]);
+        if (!profile) return await discoverTools(client);
+        const result = await client.listTools();
+        expect(result.nextCursor).toBeUndefined();
+        expect(result.tools).toHaveLength(25);
+        return result.tools;
+      } finally {
+        await client.close();
+        await server.close();
+      }
+    };
+    try {
+      const paged = await list(undefined);
+      expect(await list("full")).toEqual(paged);
+    } finally {
       engine.close();
     }
   });
@@ -346,7 +459,7 @@ describe("Live Bundled Stdio Child Process & Real-Time External Edit Watcher", (
     const transport = new StdioClientTransport({
       command: process.execPath,
       args: [stdioBin],
-      env: { ...process.env, VAULT_ROOT: root, VAULT_WATCH: "false" },
+      env: { ...process.env, VAULT_ROOT: root, VAULT_WATCH: "false", VAULT_TOOL_PROFILE: "" },
       stderr: "pipe",
     });
     const client = new Client({ name: "live-stdio-client", version: "1.0.0" });
@@ -356,6 +469,8 @@ describe("Live Bundled Stdio Child Process & Real-Time External Edit Watcher", (
     const coldStartMs = performance.now() - t0;
 
     try {
+      const tools = await discoverTools(client);
+      expect(new Set(tools.map((tool) => tool.name)).size).toBe(25);
       const w1 = await client.callTool({
         name: "vault_write",
         arguments: {
@@ -436,6 +551,7 @@ describe("Live Bundled Stdio Child Process & Real-Time External Edit Watcher", (
 
 describe("ChatGPT Cloud OAuth 2.1 (PKCE + DCR + Refresh) & Bearer Auth", () => {
   it("completes full RFC 9728/8414/7591 OAuth 2.1 PKCE flow and enforces 401 without valid token", async () => {
+    vi.stubEnv("VAULT_TOOL_PROFILE", undefined);
     const crypto = await import("node:crypto");
     const engine = makeTempVault();
     const handle = await startHttpMcpServer(engine, {
@@ -529,9 +645,12 @@ describe("ChatGPT Cloud OAuth 2.1 (PKCE + DCR + Refresh) & Bearer Auth", () => {
           requestInit: { headers: { Authorization: `Bearer ${tokens.access_token}` } },
         }),
       );
-      const { tools } = await client.listTools();
-      expect(tools.length).toBe(25);
-      await client.close();
+      try {
+        const tools = await discoverTools(client);
+        expect(new Set(tools.map((tool) => tool.name)).size).toBe(25);
+      } finally {
+        await client.close();
+      }
 
       // 7. Refresh token rotation works cleanly
       const refRes = await fetch(`${base}/oauth/token`, {
@@ -645,6 +764,13 @@ describe("Code-Aware Memory, Knowledge Verification, Swarm Collaboration & Proac
       expect(auditText).toContain("missing_source");
       expect(auditText).toContain("numeric_conflict");
       expect(auditText).toContain("DOWNGRADED");
+      expect(auditRes.structuredContent).toMatchObject({
+        data: {
+          action: "audit",
+          findings: expect.arrayContaining([expect.objectContaining({ issueKind: "missing_source" })]),
+          downgraded: expect.arrayContaining([expect.objectContaining({ targetType: "fact" })]),
+        },
+      });
 
       const downgradedFacts = engine.listFacts({ project: "core", entity: "api" });
       expect(downgradedFacts.every((f) => f.confidence <= 0.35)).toBe(true);
@@ -703,13 +829,21 @@ describe("Code-Aware Memory, Knowledge Verification, Swarm Collaboration & Proac
       expect((acceptRes.content as Array<{ text: string }>)[0]!.text).toContain("HANDOFF_ACCEPTED");
 
       // 4. Proactive refresh requests on agent connect (initialize) AND agent talk
-      await client1.callTool({
+      const refresh = await client1.callTool({
         name: "vault_verify",
         arguments: {
           action: "request_refresh",
           id: "con-drifted-auth",
           reason: "Re-check after auth refactor",
         },
+      });
+
+      expect(refresh.structuredContent).toMatchObject({
+        data: { targetType: "note", targetId: "con-drifted-auth", status: "refresh_requested" },
+      });
+      const report = await client1.callTool({ name: "vault_verify", arguments: { action: "report", limit: 1 } });
+      expect(report.structuredContent).toMatchObject({
+        truncated: true, data: { recentIssues: [expect.objectContaining({ targetId: "con-drifted-auth" })] },
       });
 
       // Connect a fresh agent -> server instructions immediately request refresh!

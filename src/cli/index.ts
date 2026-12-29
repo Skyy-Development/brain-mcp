@@ -1,7 +1,9 @@
 #!/usr/bin/env node
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { resolveVaultRoot } from "../core/config.js";
 import { startHttpMcpServer } from "../mcp/http.js";
+import { backupVaultDatabase } from "../store/backup.js";
 import { VaultEngine } from "../store/engine.js";
 import {
   renderCliBanner,
@@ -50,6 +52,7 @@ function printHelp(): void {
       "  doctor    [--root <dir>]                  Run health, wikilink & compaction diagnostics",
       "  compact   [--days 14] [--apply]           Roll up old checkpoints (dry-run unless --apply)",
       "  reindex   [--full]                        Sync/rebuild SQLite FTS5 index from Markdown",
+      "  backup    <file.db> [--root <dir>]        Save SQLite to a new file, including committed WAL data",
       "  bench     [--notes 500]                   Run live latency & token-savings benchmark suite",
       "  install   [--http] [--url <https://...>]  Wire ai-brain-vault + vault-memory skill into Antigravity",
       "  config    [--root <dir>]                  Print Antigravity / Claude / Cursor MCP JSON configs",
@@ -64,6 +67,17 @@ async function main() {
 
   if (command === "help" || command === "--help" || command === "-h") {
     printHelp();
+    return;
+  }
+
+  if (command === "backup") {
+    if (rest.length !== 1 || !rest[0] || flags.root === true || Object.keys(flags).some((key) => key !== "root")) {
+      throw new Error("Usage: vault backup <file.db> [--root <dir>]");
+    }
+    const saved = await backupVaultDatabase(resolveVaultRoot(explicitRoot), rest[0]);
+    process.stdout.write(
+      `[OK] Saved SQLite backup to ${saved.path} (${saved.sizeBytes} bytes). Save matching vault files separately.\n`,
+    );
     return;
   }
 

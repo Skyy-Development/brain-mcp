@@ -20,7 +20,10 @@ async function main() {
   const mcpServer = createVaultMcpServer(engine);
   const transport = new StdioServerTransport();
 
+  let stopping = false;
   const shutdown = async () => {
+    if (stopping) return;
+    stopping = true;
     try {
       await watcher?.close();
     } catch {
@@ -37,6 +40,8 @@ async function main() {
 
   process.on("SIGINT", () => void shutdown());
   process.on("SIGTERM", () => void shutdown());
+  // MCP clients normally disconnect by closing the pipe. The watcher keeps Node alive after EOF.
+  process.stdin.once("end", () => void shutdown());
 
   await mcpServer.connect(transport);
   process.stderr.write(

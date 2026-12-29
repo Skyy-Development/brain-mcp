@@ -81,27 +81,21 @@ export interface SplitFrontmatterResult {
   bodyStartLine: number; // 1-indexed line number where body begins in raw file
 }
 
+function frontmatterBlock(normalized: string) {
+  if (!normalized.startsWith("---\n")) return null;
+  const lines = normalized.split("\n");
+  // Indented delimiters are legal content inside YAML block scalars.
+  const endIdx = lines.findIndex((line, i) => i > 0 && /^(---|\.\.\.)[ \t]*$/.test(line));
+  if (endIdx < 0) return null;
+  return { yamlText: lines.slice(1, endIdx).join("\n"), lines, endIdx };
+}
+
 export function splitFrontmatter(rawContent: string): SplitFrontmatterResult {
   const normalized = normalizeNewlines(rawContent);
-  if (!normalized.startsWith("---\n") && normalized !== "---") {
-    return { data: {}, body: normalized, bodyStartLine: 1 };
-  }
+  const block = frontmatterBlock(normalized);
+  if (!block) return { data: {}, body: normalized, bodyStartLine: 1 };
 
-  const lines = normalized.split("\n");
-  let endIdx = -1;
-  for (let i = 1; i < lines.length; i++) {
-    const trimmed = (lines[i] ?? "").trim();
-    if (trimmed === "---" || trimmed === "...") {
-      endIdx = i;
-      break;
-    }
-  }
-
-  if (endIdx === -1) {
-    return { data: {}, body: normalized, bodyStartLine: 1 };
-  }
-
-  const yamlText = lines.slice(1, endIdx).join("\n");
+  const { yamlText, lines, endIdx } = block;
   let data: Record<string, unknown> = {};
   try {
     const parsed = YAML.parse(yamlText);
@@ -126,14 +120,7 @@ export function splitFrontmatter(rawContent: string): SplitFrontmatterResult {
   };
 }
 
-function extractSections(body: string, bodyStartLine: number): SectionNode[] {
-  const lines = body.split("\n");
-  const rawHeaders: Array<{
-    heading: string;
-    depth: number;
-    lineOffset: number;
-  }> = [];
-
+function* outsideFences(lines: string[]): Generator<[number, string]> {
   let inFence = false;
   let fenceChar = "";
   let fenceLen = 0;
@@ -147,18 +134,34 @@ function extractSections(body: string, bodyStartLine: number): SectionNode[] {
         inFence = true;
         fenceChar = marker[0] ?? "`";
         fenceLen = marker.length;
-      } else if (marker[0] === fenceChar && marker.length >= fenceLen) {
+      } else if (
+        marker[0] === fenceChar && marker.length >= fenceLen &&
+        !line.slice(fenceMatch[0].length).trim()
+      ) {
         inFence = false;
       }
       continue;
     }
     if (inFence) continue;
 
-    const headingMatch = line.match(/^(#{1,6})\s+(.+?)\s*#*$/);
+    yield [i, line];
+  }
+}
+
+function extractSections(body: string, bodyStartLine: number): SectionNode[] {
+  const lines = body.split("\n");
+  const rawHeaders: Array<{
+    heading: string;
+    depth: number;
+    lineOffset: number;
+  }> = [];
+
+  for (const [i, line] of outsideFences(lines)) {
+    const headingMatch = line.match(/^ {0,3}(#{1,6})[ \t]+(.+)$/);
     if (headingMatch && headingMatch[1] && headingMatch[2]) {
       rawHeaders.push({
         depth: headingMatch[1].length,
-        heading: headingMatch[2].trim(),
+        heading: headingMatch[2].replace(/[ \t]+#+[ \t]*$/, "").trim(),
         lineOffset: i,
       });
     }
@@ -252,26 +255,9 @@ function extractWikilinks(
   }
 
   const lines = body.split("\n");
-  let inFence = false;
-  let fenceChar = "";
-  let fenceLen = 0;
   const wikiRe = /\[\[([^\]|#]+?)(?:#[^\]|]+)?(?:\|([^\]]+))?\]\]/g;
 
-  for (const line of lines) {
-    const fenceMatch = line.match(/^\s*(`{3,}|~{3,})/);
-    if (fenceMatch && fenceMatch[1]) {
-      const marker = fenceMatch[1];
-      if (!inFence) {
-        inFence = true;
-        fenceChar = marker[0] ?? "`";
-        fenceLen = marker.length;
-      } else if (marker[0] === fenceChar && marker.length >= fenceLen) {
-        inFence = false;
-      }
-      continue;
-    }
-    if (inFence) continue;
-
+  for (const [, line] of outsideFences(lines)) {
     // Strip inline code spans so `[[example]]` isn't treated as a real edge
     const sanitized = line.replace(/`[^`]*`/g, "");
     wikiRe.lastIndex = 0;
@@ -293,7 +279,7 @@ function extractWikilinks(
   return links;
 }
 
-function normalizeTags(raw: unknown): string[] {
+export function normalizeTags(raw: unknown): string[] {
   if (Array.isArray(raw)) {
     return Array.from(
       new Set(
@@ -340,7 +326,8 @@ export function parseMarkdownNote(
       ? "archived"
       : "active";
 
-  const firstH1 = body.match(/^#\s+(.+)$/m)?.[1]?.trim();
+  const sections = extractSections(body, bodyStartLine);
+  const firstH1 = sections.find((section) => section.depth === 1)?.heading;
   const title =
     typeof data.title === "string" && data.title.trim()
       ? data.title.trim()
@@ -354,7 +341,7 @@ export function parseMarkdownNote(
   const project =
     typeof data.project === "string" && data.project.trim()
       ? slugify(data.project.trim(), 48)
-      : posixPath.startsWith("01_PROJECTS/")
+      : data.project !== null && posixPath.startsWith("01_PROJECTS/")
         ? (posixPath.split("/")[1] ?? null)
         : null;
 
@@ -399,7 +386,6 @@ export function parseMarkdownNote(
         : null,
   };
 
-  const sections = extractSections(body, bodyStartLine);
   const summary = extractSummary(sections, body, tldr);
   const links = extractWikilinks(body, frontmatter);
 
@@ -418,7 +404,7 @@ export function parseMarkdownNote(
   };
 }
 
-export function serializeNote(frontmatter: NoteFrontmatter, body: string): string {
+export function serializeNote(frontmatter: NoteFrontmatter, body: string, previousRaw?: string): string {
   const ordered: Record<string, unknown> = {
     id: frontmatter.id,
     title: frontmatter.title,
@@ -439,67 +425,35 @@ export function serializeNote(frontmatter: NoteFrontmatter, body: string): strin
     ordered.expires_at = frontmatter.expires_at;
   }
 
-  const yamlBlock = YAML.stringify(ordered, {
-    lineWidth: 0,
-    defaultStringType: "PLAIN",
-  }).trimEnd();
-
-  const cleanBody = normalizeNewlines(body).trim();
-  return `---\n${yamlBlock}\n---\n\n${cleanBody}\n`;
+  const block = previousRaw ? frontmatterBlock(normalizeNewlines(previousRaw)) : null;
+  const doc = block ? YAML.parseDocument(block.yamlText) : new YAML.Document(ordered);
+  if (block) {
+    // Update the existing map so editor-specific keys and comments survive.
+    if (doc.errors.length || (doc.contents && !YAML.isMap(doc.contents))) {
+      throw new Error("Cannot safely update malformed YAML frontmatter. Repair it before editing this note.");
+    }
+    for (const [key, value] of Object.entries(ordered)) doc.set(key, value);
+    if (!frontmatter.superseded_by) doc.delete("superseded_by");
+    if (!frontmatter.expires_at) doc.delete("expires_at");
+  }
+  const yamlBlock = doc.toString({ lineWidth: 0, defaultStringType: "PLAIN" }).trimEnd();
+  const normalized = normalizeNewlines(body);
+  return `---\n${yamlBlock}\n---\n\n${normalized}${normalized.endsWith("\n") ? "" : "\n"}`;
 }
 
-function findSectionSpan(
-  lines: string[],
-  targetHeading: string,
-): { startIdx: number; endIdx: number; depth: number } | null {
-  const normalizedTarget = targetHeading
-    .replace(/^#{1,6}\s+/, "")
-    .trim()
-    .toLowerCase();
-
-  let inFence = false;
-  let fenceChar = "";
-  let fenceLen = 0;
-
-  let matchStart = -1;
-  let matchDepth = 2;
-
-  for (let i = 0; i < lines.length; i++) {
-    const line = lines[i] ?? "";
-    const fenceMatch = line.match(/^\s*(`{3,}|~{3,})/);
-    if (fenceMatch && fenceMatch[1]) {
-      const marker = fenceMatch[1];
-      if (!inFence) {
-        inFence = true;
-        fenceChar = marker[0] ?? "`";
-        fenceLen = marker.length;
-      } else if (marker[0] === fenceChar && marker.length >= fenceLen) {
-        inFence = false;
-      }
-      continue;
-    }
-    if (inFence) continue;
-
-    const h = line.match(/^(#{1,6})\s+(.+?)\s*#*$/);
-    if (h && h[1] && h[2]) {
-      const depth = h[1].length;
-      const text = h[2].trim().toLowerCase();
-
-      if (matchStart === -1) {
-        if (text === normalizedTarget) {
-          matchStart = i;
-          matchDepth = depth;
-        }
-      } else if (depth <= matchDepth) {
-        return { startIdx: matchStart, endIdx: i - 1, depth: matchDepth };
-      }
-    }
+function findSectionSpan(body: string, heading: string) {
+  if (!heading || /[\r\n]/.test(heading)) throw new Error("Expected a single non-empty section heading.");
+  const target = heading.toLowerCase();
+  // Use the same boundaries as section reads. A nested heading is its own
+  // editable section, not part of its parent's replacement text.
+  const matches = extractSections(body, 0).filter(
+    (section) => section.heading.toLowerCase() === target || section.headingPath.toLowerCase() === target,
+  );
+  if (matches.length > 1) {
+    throw new Error(`Ambiguous heading "${heading}". Specify the full heading path or use replace_block.`);
   }
-
-  if (matchStart !== -1) {
-    return { startIdx: matchStart, endIdx: lines.length - 1, depth: matchDepth };
-  }
-  return null;
+  const match = matches[0];
+  return match && { startIdx: match.startLine, endIdx: match.endLine };
 }
 
 /**
@@ -515,9 +469,9 @@ export function upsertSectionInBody(
   const normalizedBody = normalizeNewlines(body);
   const lines = normalizedBody.split("\n");
   const cleanHeading = targetHeading.replace(/^#{1,6}\s+/, "").trim();
-  const cleanContent = normalizeNewlines(newContent).trim();
+  const cleanContent = normalizeNewlines(newContent).replace(/^\n+|\n+$/g, "");
 
-  const span = findSectionSpan(lines, cleanHeading);
+  const span = findSectionSpan(normalizedBody, cleanHeading);
   if (!span) {
     const hashes = "#".repeat(Math.min(6, Math.max(1, defaultDepth)));
     const trimmed = normalizedBody.trimEnd();
@@ -528,16 +482,15 @@ export function upsertSectionInBody(
     };
   }
 
-  const hashes = "#".repeat(span.depth);
-  const replacementLines = [`${hashes} ${cleanHeading}`, ...cleanContent.split("\n"), ""];
   const nextLines = [
-    ...lines.slice(0, span.startIdx),
-    ...replacementLines,
+    ...lines.slice(0, span.startIdx + 1),
+    ...cleanContent.split("\n"),
+    "",
     ...lines.slice(span.endIdx + 1),
   ];
 
   return {
-    body: nextLines.join("\n").replace(/\n{3,}/g, "\n\n").trim(),
+    body: nextLines.join("\n"),
     created: false,
   };
 }
@@ -554,9 +507,9 @@ export function appendToSectionInBody(
   const normalizedBody = normalizeNewlines(body);
   const lines = normalizedBody.split("\n");
   const cleanHeading = targetHeading.replace(/^#{1,6}\s+/, "").trim();
-  const cleanAddition = normalizeNewlines(addition).trim();
+  const cleanAddition = normalizeNewlines(addition).replace(/^\n+|\n+$/g, "");
 
-  const span = findSectionSpan(lines, cleanHeading);
+  const span = findSectionSpan(normalizedBody, cleanHeading);
   if (!span) {
     return upsertSectionInBody(normalizedBody, cleanHeading, cleanAddition, defaultDepth);
   }
@@ -574,7 +527,7 @@ export function appendToSectionInBody(
   ];
 
   return {
-    body: nextLines.join("\n").replace(/\n{3,}/g, "\n\n").trim(),
+    body: nextLines.join("\n"),
     created: false,
   };
 }

@@ -24,8 +24,8 @@ Deploy the **AI Brain MCP Vault** (24 MCP tools, 3D Spatial Vault UI, live SSE A
                             │
                             ▼
               Persistent Volume (/data/vault)
-              ├── 00_INDEX/ … 05_ARCHIVE/  (Markdown)
-              └── .vault/index.sqlite      (SQLite WAL)
+              ├── 00_INDEX/ … 99_ARCHIVE/  (Markdown and media)
+              └── .vault/index.db          (SQLite WAL)
 ```
 
 ---
@@ -237,16 +237,69 @@ docker run -d \
   mkdir -p ./vault && sudo chown -R 1000:1000 ./vault
   ```
 
-### Safe Backup (Markdown + SQLite)
-Stop briefly (or back up the Markdown plane directly—SQLite can always be rebuilt from Markdown with `vault_maintain(action="reindex")`):
+### Back up SQLite and the vault files together
+
+Markdown rebuilds the note and search indexes. Tasks, facts, claims, handoffs,
+revision history, media metadata and published workbench records need
+`.vault/index.db`. Reindexing the Markdown mirrors alone leaves those tables
+empty. The database also depends on the corresponding notes and media files.
+
+For a database-only snapshot, run `node dist/cli.js backup /backups/snapshot.db --root /data/vault`
+where `/backups` is a private, persistent destination. The command includes
+committed WAL transactions, checks the snapshot and refuses to replace an
+existing file. The SQLite snapshot can run while the service is online.
+
+For a coordinated backup, pause external editors and other writers. The
+following Bash example briefly stops the running Compose service and uses
+its configured volume. Run it from the project directory with the current
+image already built. The archive contains private data, so store a protected
+copy off the machine.
 
 ```bash
-# Back up named volume to a timestamped tarball
-docker run --rm \
-  -v ai-brain_vault_data:/data:ro \
-  -v "$PWD":/backup \
-  alpine tar czf "/backup/vault-backup-$(date +%Y%m%d-%H%M%S).tar.gz" -C /data .
+backup_dir=$(mktemp -d "$HOME/brain-backup.XXXXXXXX")
+(
+  set -eu
+  umask 077
+  docker compose stop ai-brain-vault
+  trap 'docker compose start ai-brain-vault' EXIT
+  docker compose run --rm --no-deps -T ai-brain-vault sh -ec '
+    node dist/cli.js backup /tmp/backup/index.db --root /data/vault >&2
+    tar -czf - --exclude="vault/.vault/index.db" --exclude="vault/.vault/index.db-*" \
+      -C /data vault -C /tmp backup/index.db
+  ' > "$backup_dir/vault.tar.gz.partial"
+  tar -tzf "$backup_dir/vault.tar.gz.partial" >/dev/null
+  mv "$backup_dir/vault.tar.gz.partial" "$backup_dir/vault.tar.gz"
+  echo "$backup_dir/vault.tar.gz"
+)
 ```
+
+### Verify recovery in a fresh directory
+
+Use the archive from that backup and keep the live volume intact. Restore
+the files and database **before** starting the engine. Initializing against
+missing Markdown can remove notes and their linked history. Never mix a
+snapshot with another database's `-wal`, `-shm` or `-journal` files.
+
+```bash
+(
+  set -eu
+  recovered=$(mktemp -d "$HOME/brain-restore.XXXXXXXX")
+  tar -xzf "$backup_dir/vault.tar.gz" -C "$recovered"
+  mv "$recovered/backup/index.db" "$recovered/vault/.vault/index.db"
+  docker run --rm --user "$(id -u):$(id -g)" -v "$recovered/vault:/data/vault" \
+    ai-brain-vault:latest sh -ec '
+      node dist/cli.js init
+      node dist/cli.js reindex --full
+      node dist/cli.js status
+    '
+  echo "$recovered/vault"
+)
+```
+
+Check a known note, a task, a fact, a handoff, a published item and a media
+attachment before switching the service to the recovered directory. Active
+claims retain their original expiry times. Ensure the container user has
+write access to the restored files. Keep the original backup unchanged.
 
 ### Zero-Friction Upgrade
 ```bash

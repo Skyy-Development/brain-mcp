@@ -75,6 +75,7 @@ export interface RevisionSummary {
 export interface RevisionHistoryResult {
   note: NoteRecord;
   revisions: RevisionSummary[];
+  truncated: boolean;
   text: string;
 }
 
@@ -449,6 +450,7 @@ export function stashArtifact(
 // ── Chronological Activity & Decision Timeline ───────────────────────────────
 
 interface RawTimelineNoteRow {
+  matched: number;
   id: string;
   title: string;
   type: string;
@@ -462,6 +464,7 @@ interface RawTimelineNoteRow {
 }
 
 interface RawTimelineFactRow {
+  matched: number;
   id: string;
   project: string | null;
   entity: string;
@@ -515,7 +518,7 @@ export function getVaultTimeline(
 
   const noteRows = engine.vdb.db
     .prepare(
-      `SELECT id, title, type, status, project, tldr, token_count, rev, updated_at, is_archived
+      `SELECT COUNT(*) OVER () AS matched, id, title, type, status, project, tldr, token_count, rev, updated_at, is_archived
        FROM notes
        WHERE ${noteClauses.join(" AND ")}
        ORDER BY updated_at DESC
@@ -523,6 +526,7 @@ export function getVaultTimeline(
     )
     .all(...noteParams, limit) as unknown as RawTimelineNoteRow[];
 
+  let totalMatched = noteRows[0]?.matched ?? 0;
   const combined: TimelineEntry[] = noteRows.map((r) => {
     const stateSuffix =
       r.status === "superseded"
@@ -555,7 +559,7 @@ export function getVaultTimeline(
 
     const factRows = engine.vdb.db
       .prepare(
-        `SELECT id, project, entity, fact, valid_from, valid_until, superseded_by, updated_at
+        `SELECT COUNT(*) OVER () AS matched, id, project, entity, fact, valid_from, valid_until, superseded_by, updated_at
          FROM facts
          WHERE ${factClauses.join(" AND ")}
          ORDER BY updated_at DESC
@@ -563,6 +567,7 @@ export function getVaultTimeline(
       )
       .all(...factParams, limit) as unknown as RawTimelineFactRow[];
 
+    totalMatched += factRows[0]?.matched ?? 0;
     for (const f of factRows) {
       const invalidated = f.valid_until !== null;
       const ts = invalidated ? (f.valid_until ?? f.updated_at) : f.updated_at;
@@ -584,7 +589,6 @@ export function getVaultTimeline(
   }
 
   combined.sort((a, b) => b.ts.localeCompare(a.ts));
-  const totalMatched = combined.length;
   const entries = combined.slice(0, limit);
 
   const scopeParts = [
@@ -996,6 +1000,7 @@ export function listNoteRevisions(
   return {
     note,
     revisions,
+    truncated: bounded.truncated,
     text: bounded.text,
   };
 }
@@ -1244,7 +1249,7 @@ export function restoreNoteRevision(
     rev: newRev,
   };
 
-  const serialized = serializeNote(nextFrontmatter, guardBody.content);
+  const serialized = serializeNote(nextFrontmatter, guardBody.content, targetRow.content);
   atomicWriteFileSync(absPath, serialized);
   const indexed = indexSingleFile(engine.vdb, engine.config.vaultRoot, absPath);
 

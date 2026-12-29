@@ -159,7 +159,10 @@ export function registerMemoryToolPack(ctx: ToolPackContext): void {
             `SCRATCHPAD_SET [${entry.scope}/${entry.key}] ~${entry.tokenCount}t${expPart}`,
           ];
           if (warnings.length > 0) lines.push(`WARN: ${warnings.join(" | ")}`);
-          return { content: [{ type: "text", text: lines.join("\n") }] };
+          return {
+            structuredContent: { data: { scope: entry.scope, key: entry.key, expiresAt: entry.expiresAt, warnings } },
+            content: [{ type: "text", text: lines.join("\n") }],
+          };
         }
 
         if (args.action === "get") {
@@ -173,11 +176,13 @@ export function registerMemoryToolPack(ctx: ToolPackContext): void {
           });
           if (!entry) {
             return {
+              structuredContent: { status: "not_found", scope: scopeLabel, key: args.key },
               content: [{ type: "text", text: `SCRATCHPAD_MISS [${scopeLabel}/${args.key.trim()}]` }],
             };
           }
           const expPart = entry.expiresAt ? ` | exp:${entry.expiresAt}` : "";
           return {
+            structuredContent: { data: entry },
             content: [
               {
                 type: "text",
@@ -192,6 +197,7 @@ export function registerMemoryToolPack(ctx: ToolPackContext): void {
           const scopeLabel = args.scope?.trim() || "*";
           if (entries.length === 0) {
             return {
+              structuredContent: { status: "no_match", items: [] },
               content: [{ type: "text", text: `SCRATCHPAD ${scopeLabel} | 0 entries` }],
             };
           }
@@ -203,7 +209,13 @@ export function registerMemoryToolPack(ctx: ToolPackContext): void {
               return `- [${e.scope}/${e.key}] (~${e.tokenCount}t${exp}): ${singleLine(e.value, 90)}`;
             }),
           ];
-          return { content: [{ type: "text", text: lines.join("\n") }] };
+          return {
+            structuredContent: {
+              items: entries.map(({ value, ...entry }) => ({ ...entry, preview: singleLine(value, 90) })),
+              truncated: entries.some((e) => e.value.length > 90),
+            },
+            content: [{ type: "text", text: lines.join("\n") }],
+          };
         }
 
         if (args.action === "delete") {
@@ -216,6 +228,7 @@ export function registerMemoryToolPack(ctx: ToolPackContext): void {
             key: args.key,
           });
           return {
+            structuredContent: { status: ok ? "ok" : "not_found", deleted: ok, scope: scopeLabel, key: args.key },
             content: [
               {
                 type: "text",
@@ -231,6 +244,7 @@ export function registerMemoryToolPack(ctx: ToolPackContext): void {
         const removed = clearScratchpad(engine.vdb, { scope: args.scope });
         const scopeLabel = args.scope?.trim() || "*";
         return {
+          structuredContent: { removed, scope: scopeLabel },
           content: [
             {
               type: "text",
@@ -291,7 +305,10 @@ export function registerMemoryToolPack(ctx: ToolPackContext): void {
             `TASK_ADDED [${task.id}] P${task.priority} ${task.status}${task.project ? ` proj:${task.project}` : ""} — ${task.title}${task.linkedNote ? ` [[${task.linkedNote}]]` : ""}`,
           ];
           if (warnings.length > 0) lines.push(`WARN: ${warnings.join(" | ")}`);
-          return { content: [{ type: "text", text: lines.join("\n") }] };
+          return {
+            structuredContent: { data: task, warnings },
+            content: [{ type: "text", text: lines.join("\n") }],
+          };
         }
 
         if (args.action === "update") {
@@ -312,7 +329,10 @@ export function registerMemoryToolPack(ctx: ToolPackContext): void {
             `TASK_UPDATED [${task.id}] P${task.priority} ${task.status}${task.project ? ` proj:${task.project}` : ""} — ${task.title}${task.linkedNote ? ` [[${task.linkedNote}]]` : ""}`,
           ];
           if (warnings.length > 0) lines.push(`WARN: ${warnings.join(" | ")}`);
-          return { content: [{ type: "text", text: lines.join("\n") }] };
+          return {
+            structuredContent: { data: task, warnings },
+            content: [{ type: "text", text: lines.join("\n") }],
+          };
         }
 
         if (args.action === "complete") {
@@ -332,7 +352,10 @@ export function registerMemoryToolPack(ctx: ToolPackContext): void {
             `TASK_DONE [${task.id}] P${task.priority}${task.project ? ` proj:${task.project}` : ""} — ${task.title}`,
           ];
           if (warnings.length > 0) lines.push(`WARN: ${warnings.join(" | ")}`);
-          return { content: [{ type: "text", text: lines.join("\n") }] };
+          return {
+            structuredContent: { data: task, warnings },
+            content: [{ type: "text", text: lines.join("\n") }],
+          };
         }
 
         if (args.action === "delete") {
@@ -341,6 +364,7 @@ export function registerMemoryToolPack(ctx: ToolPackContext): void {
           }
           const ok = deleteTask(engine.vdb, engine.config.vaultRoot, args.id);
           return {
+            structuredContent: { status: ok ? "ok" : "not_found", deleted: ok, id: args.id },
             content: [
               {
                 type: "text",
@@ -358,6 +382,7 @@ export function registerMemoryToolPack(ctx: ToolPackContext): void {
           const scope = args.project?.trim() ? ` | proj:${slugify(args.project.trim(), 48)}` : "";
           if (tasks.length === 0) {
             return {
+              structuredContent: { status: "no_match", items: [] },
               content: [{ type: "text", text: `NEXT_TASKS 0${scope} | No open tasks.` }],
             };
           }
@@ -370,7 +395,10 @@ export function registerMemoryToolPack(ctx: ToolPackContext): void {
               lines.push(`   notes: ${singleLine(t.notes, 140)}`);
             }
           });
-          return { content: [{ type: "text", text: lines.join("\n") }] };
+          return {
+            structuredContent: { items: tasks },
+            content: [{ type: "text", text: lines.join("\n") }],
+          };
         }
 
         // list
@@ -386,6 +414,7 @@ export function registerMemoryToolPack(ctx: ToolPackContext): void {
         ].filter(Boolean);
         if (tasks.length === 0) {
           return {
+            structuredContent: { status: "no_match", items: [] },
             content: [{ type: "text", text: `${headerParts.join(" | ")} | No matching tasks.` }],
           };
         }
@@ -396,7 +425,10 @@ export function registerMemoryToolPack(ctx: ToolPackContext): void {
               `- [${t.id}] P${t.priority} ${t.status}${t.project ? ` (${t.project})` : ""} — ${t.title}${t.linkedNote ? ` [[${t.linkedNote}]]` : ""}${t.notes ? ` | ${singleLine(t.notes, 90)}` : ""}`,
           ),
         ];
-        return { content: [{ type: "text", text: lines.join("\n") }] };
+        return {
+          structuredContent: { items: tasks },
+          content: [{ type: "text", text: lines.join("\n") }],
+        };
       });
     },
   );
@@ -470,7 +502,10 @@ export function registerMemoryToolPack(ctx: ToolPackContext): void {
               `WARN: Secret guard (${engine.config.secretPolicy}): ${findingCount} finding(s) handled.`,
             );
           }
-          return { content: [{ type: "text", text: lines.join("\n") }] };
+          return {
+            structuredContent: { data: res },
+            content: [{ type: "text", text: lines.join("\n") }],
+          };
         }
 
         if (args.action === "supersede") {
@@ -529,9 +564,6 @@ export function registerMemoryToolPack(ctx: ToolPackContext): void {
             stage: args.stage,
             supersedesId: targetId,
           });
-          if (!res.created && res.record.id !== targetId) {
-            engine.invalidateFact(targetId, res.record.id);
-          }
 
           const lines = [
             `FACT_SUPERSEDED [${targetId}] -> [${res.record.id}] ${res.record.entity}: ${res.record.fact}`,
@@ -541,7 +573,10 @@ export function registerMemoryToolPack(ctx: ToolPackContext): void {
               `WARN: Secret guard (${engine.config.secretPolicy}): ${findingCount} finding(s) handled.`,
             );
           }
-          return { content: [{ type: "text", text: lines.join("\n") }] };
+          return {
+            structuredContent: { data: res, supersedesId: targetId },
+            content: [{ type: "text", text: lines.join("\n") }],
+          };
         }
 
         if (args.action === "invalidate") {
@@ -551,6 +586,7 @@ export function registerMemoryToolPack(ctx: ToolPackContext): void {
           }
           const ok = engine.invalidateFact(targetId);
           return {
+            structuredContent: { status: ok ? "ok" : "not_found", invalidated: ok, id: targetId },
             content: [
               {
                 type: "text",
@@ -570,9 +606,9 @@ export function registerMemoryToolPack(ctx: ToolPackContext): void {
               entity: args.entity,
               query: args.query,
               includeExpired: true,
-              limit: args.query?.trim() ? 100 : limit,
-            })
-            .slice(0, limit);
+              stage: args.stage,
+              limit,
+            });
 
           const activeCount = facts.filter((f) => f.validUntil === null).length;
           const expiredCount = facts.length - activeCount;
@@ -584,6 +620,7 @@ export function registerMemoryToolPack(ctx: ToolPackContext): void {
 
           if (facts.length === 0) {
             return {
+              structuredContent: { status: "no_match", items: [] },
               content: [{ type: "text", text: `${headerParts.join(" | ")} | No facts found.` }],
             };
           }
@@ -599,21 +636,23 @@ export function registerMemoryToolPack(ctx: ToolPackContext): void {
               return `- [${state}] [${f.id}] ${f.entity}: ${f.fact} (${window}${chain})`;
             }),
           ];
-          return { content: [{ type: "text", text: lines.join("\n") }] };
+          return {
+            structuredContent: { items: facts },
+            content: [{ type: "text", text: lines.join("\n") }],
+          };
         }
 
         // list or search (active facts only)
         const limit = args.limit ?? 30;
-        const fetchLimit = args.action === "search" || args.query?.trim() ? 100 : limit;
         const facts = engine
           .listFacts({
             project: normalizedProject,
             entity: args.entity,
             query: args.query,
             includeExpired: false,
-            limit: fetchLimit,
-          })
-          .slice(0, limit);
+            stage: args.stage,
+            limit,
+          });
 
         const label = args.action === "search" ? "FACT_SEARCH" : "FACTS";
         const headerParts = [
@@ -625,6 +664,7 @@ export function registerMemoryToolPack(ctx: ToolPackContext): void {
 
         if (facts.length === 0) {
           return {
+            structuredContent: { status: "no_match", items: [] },
             content: [{ type: "text", text: `${headerParts.join(" | ")} | No active facts.` }],
           };
         }
@@ -637,7 +677,10 @@ export function registerMemoryToolPack(ctx: ToolPackContext): void {
             return `- [${f.id}] ${f.entity}: ${f.fact}${f.project ? ` (${f.project})` : ""} [${f.validFrom.slice(0, 10)}${stageTag}${shaTag}${f.sourceNote ? ` src:${f.sourceNote}` : ""}]`;
           }),
         ];
-        return { content: [{ type: "text", text: lines.join("\n") }] };
+        return {
+          structuredContent: { items: facts },
+          content: [{ type: "text", text: lines.join("\n") }],
+        };
       });
     },
   );
@@ -727,7 +770,10 @@ export function registerMemoryToolPack(ctx: ToolPackContext): void {
         const receiptLines = formatWriteReceipt(res).split("\n");
         const factsSuffix = decisions.length > 0 ? ` | facts:+${decisions.length}` : "";
         receiptLines[0] = `CHECKPOINT ${receiptLines[0] ?? ""}${factsSuffix}`;
-        return { content: [{ type: "text", text: receiptLines.join("\n") }] };
+        return {
+          structuredContent: { data: res, decisions: decisions.length },
+          content: [{ type: "text", text: receiptLines.join("\n") }],
+        };
       });
     },
   );

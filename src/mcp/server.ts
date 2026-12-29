@@ -1,5 +1,9 @@
+import { VaultMcpServer } from "./discovery.js";
 import { McpServer, ResourceTemplate } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
+import { applySecretPolicy } from "../core/security.js";
+import { estimateTokens } from "../core/tokens.js";
+import { errorInfo, noteSource, readNotes } from "./results.js";
 import { DELIVERY_STAGES, NOTE_STATUSES, NOTE_TYPES } from "../core/types.js";
 import { checkRepoHeadChanged } from "../store/code-memory.js";
 import type { CrawlTrace } from "../store/crawler.js";
@@ -175,7 +179,7 @@ export function buildVaultConnectInstructions(engine: VaultEngine): string {
 }
 
 /**
- * Builds the token-efficient MCP server exposing 23 tools,
+ * Builds the token-efficient MCP server exposing core and extended tools,
  * 4 vault:// resources, 3 prompts, and proactive agent data-refresh requests.
  */
 export function createVaultMcpServer(
@@ -183,7 +187,12 @@ export function createVaultMcpServer(
   opts?: { onActivity?: (ev: VaultActivityEvent) => void; authIdentity?: string | null },
 ): McpServer {
   const emit = (ev: Omit<VaultActivityEvent, "ts">) => {
-    opts?.onActivity?.({ ts: new Date().toISOString(), ...ev });
+    opts?.onActivity?.({
+      ts: new Date().toISOString(),
+      ...ev,
+      detail: applySecretPolicy(ev.detail, "redact").content,
+      result: ev.result && applySecretPolicy(ev.result, "redact").content,
+    });
   };
 
   function firstTextBlock(res: ToolTextResult): string {
@@ -246,20 +255,18 @@ export function createVaultMcpServer(
     };
   }
 
-  async function runLogged<T extends ToolTextResult>(
+  async function runLogged(
     action: string,
     detail: string,
-    fn: () => Promise<T> | T,
-  ): Promise<T> {
+    fn: () => Promise<ToolTextResult> | ToolTextResult,
+    budget?: number,
+  ): Promise<ToolTextResult> {
     const t0 = performance.now();
     try {
-      const rawRes = await fn();
-      const crawlTrace = rawRes._crawl;
-      const cleanRes =
-        crawlTrace !== undefined
-          ? ({ isError: rawRes.isError, content: rawRes.content } as T)
-          : rawRes;
-      const res = maybeAttachRefreshRequest(action, cleanRes) as T;
+      const { _crawl: crawlTrace, ...cleanRes } = await fn();
+      const withRefresh = maybeAttachRefreshRequest(action, cleanRes);
+      const res = budget !== undefined && estimateTokens(firstTextBlock(withRefresh)) > budget
+        ? cleanRes : withRefresh;
       const fullText = firstTextBlock(res);
       emit({
         kind: "tool",
@@ -271,9 +278,23 @@ export function createVaultMcpServer(
         touchedIds: crawlTrace ? crawlTrace.visitedIds.slice(0, 12) : extractIdsFromText(`${detail}\n${fullText}`),
         crawl: crawlTrace,
       });
-      return res;
+      return {
+        ...res,
+        structuredContent: {
+          status: res.isError ? "error" : "ok",
+          provenance: { tool: action },
+          truncated: false,
+          ...res.structuredContent,
+          ...(budget !== undefined ? { tokensServed: estimateTokens(fullText) } : {}),
+        },
+      };
     } catch (err) {
-      const errRes = toToolError(err) as T;
+      const errRes = {
+        ...toToolError(err),
+        structuredContent: {
+          status: "error", provenance: { tool: action }, error: errorInfo(err), truncated: false,
+        },
+      };
       emit({
         kind: "tool",
         action,
@@ -287,7 +308,7 @@ export function createVaultMcpServer(
     }
   }
 
-  const server = new McpServer(
+  const server = new VaultMcpServer(
     {
       name: "ai-brain-vault",
       version: "1.0.0",
@@ -333,8 +354,17 @@ export function createVaultMcpServer(
           excludeIds: args.exclude_ids,
           learn: args.learn,
         });
-        return { content: [{ type: "text", text: res.text }] };
-      });
+        return {
+          content: [{ type: "text", text: res.text }],
+          structuredContent: {
+            scope: res.scope,
+            status: res.includedIds.length || res.includedFacts.length ? "ok" : "no_match",
+            includedIds: res.includedIds,
+            facts: res.includedFacts.map(({ id, sourceNote, commitSha, stage }) => ({ id, sourceNote, commitSha, stage })),
+            truncated: res.truncated,
+          },
+        };
+      }, args.budget_tokens ?? engine.config.defaultBriefTokens);
     },
   );
 
@@ -355,6 +385,7 @@ export function createVaultMcpServer(
         limit: z.number().int().min(1).max(30).optional(),
         max_tokens: z.number().int().min(120).max(4000).optional(),
         include_archived: z.boolean().optional(),
+        exclude_ids: z.array(z.string()).optional(),
         learn: z.boolean().optional(),
       },
       annotations: readOnly,
@@ -379,10 +410,25 @@ export function createVaultMcpServer(
           limit: args.limit,
           maxTokens: args.max_tokens,
           includeArchived: args.include_archived,
+          excludeIds: args.exclude_ids,
           learn: args.learn,
         });
-        return { content: [{ type: "text", text: res.text }] };
-      });
+        const hits = res.hits
+          .filter(({ note }) => res.text.includes(`[${note.id}]`))
+          .map(({ note, matchSource, score, snippet }) => ({
+            ...noteSource(note), title: note.title, score,
+            matchSource: matchSource ?? (res.retrieval.mode === "tags" ? "tags" : "fts"),
+            ...(args.depth !== "index" && res.text.includes(snippet) ? { snippet } : {}),
+          }));
+        return {
+          content: [{ type: "text", text: res.text }],
+          structuredContent: {
+            status: res.totalMatched ? "ok" : "no_match",
+            hits, totalMatched: res.totalMatched, retrieval: res.retrieval,
+            truncated: res.truncated, hasMore: hits.length < res.totalMatched,
+          },
+        };
+      }, args.max_tokens ?? engine.config.defaultSearchTokens);
     },
   );
 
@@ -407,46 +453,18 @@ export function createVaultMcpServer(
       const targets = args.ids && args.ids.length > 0 ? args.ids : args.id ? [args.id] : [];
       const detail = [
         targets.length > 1 ? `ids=[${targets.join(",")}]` : `id=${targets[0] ?? "?"}`,
-        `lvl=${args.level ?? (args.sections ? "section" : "summary")}`,
+        `lvl=${args.level ?? (args.sections || args.line_range ? "section" : "summary")}`,
         args.sections?.length ? `sec=[${args.sections.join(",")}]` : "",
         args.if_changed_since_rev ? `since_rev=${args.if_changed_since_rev}` : "",
       ].filter(Boolean).join(" ");
-      return runLogged("vault_read", detail, () => {
-        if (targets.length === 0) {
-          throw new Error("Provide id or ids[] to vault_read.");
-        }
-        if (targets.length === 1) {
-          const lineRange: [number, number] | undefined =
-            args.line_range && args.line_range.length >= 2
-              ? [args.line_range[0]!, args.line_range[1]!]
-              : undefined;
-          const res = engine.read({
-            id: targets[0]!,
-            level: args.level,
-            sections: args.sections,
-            lineRange,
-            maxTokens: args.max_tokens,
-            ifChangedSinceRev: args.if_changed_since_rev,
-            learn: args.learn,
-          });
-          return { content: [{ type: "text", text: res.content }] };
-        }
-        const perNoteBudget = Math.max(120, Math.floor((args.max_tokens ?? 1400) / targets.length));
-        const blocks = targets.map((noteId) => {
-          try {
-            return engine.read({
-              id: noteId,
-              level: args.level ?? "summary",
-              sections: args.sections,
-              maxTokens: perNoteBudget,
-              learn: args.learn,
-            }).content;
-          } catch (e) {
-            return `[${noteId}] ERROR: ${e instanceof Error ? e.message : String(e)}`;
-          }
-        });
-        return { content: [{ type: "text", text: blocks.join("\n\n---\n\n") }] };
-      });
+      return runLogged("vault_read", detail, () => readNotes(engine, targets, {
+        level: args.level,
+        sections: args.sections,
+        lineRange: args.line_range ? [args.line_range[0]!, args.line_range[1]!] : undefined,
+        maxTokens: args.max_tokens,
+        ifChangedSinceRev: args.if_changed_since_rev,
+        learn: args.learn,
+      }), args.max_tokens ?? (targets.length > 1 ? 1400 : engine.config.defaultReadTokens));
     },
   );
 
@@ -496,7 +514,7 @@ export function createVaultMcpServer(
           author: args.author,
           force: args.force,
         });
-        return { content: [{ type: "text", text: formatWriteReceipt(res) }] };
+        return { content: [{ type: "text", text: formatWriteReceipt(res) }], structuredContent: { data: res } };
       });
     },
   );
@@ -554,6 +572,7 @@ export function createVaultMcpServer(
             supersedesId: args.superseded_by,
           });
           return {
+            structuredContent: { data: r },
             content: [
               {
                 type: "text",
@@ -565,6 +584,7 @@ export function createVaultMcpServer(
         if (args.op === "invalidate_fact") {
           const ok = engine.invalidateFact(args.id, args.superseded_by);
           return {
+            structuredContent: { status: ok ? "ok" : "not_found", id: args.id, invalidated: ok },
             content: [{ type: "text", text: ok ? `FACT_INVALIDATED [${args.id}]` : `FACT_NOT_FOUND [${args.id}]` }],
           };
         }
@@ -587,7 +607,7 @@ export function createVaultMcpServer(
           supersededBy: args.superseded_by,
           author: args.author,
         });
-        return { content: [{ type: "text", text: formatWriteReceipt(res, res.op) }] };
+        return { content: [{ type: "text", text: formatWriteReceipt(res, res.op) }], structuredContent: { data: res } };
       });
     },
   );
@@ -621,7 +641,13 @@ export function createVaultMcpServer(
           maxNodes: args.max_nodes,
           allowCrossProject: args.allow_cross_project,
         });
-        return { content: [{ type: "text", text: formatGraphCompact(g) }] };
+        return {
+          content: [{ type: "text", text: formatGraphCompact(g) }],
+          structuredContent: {
+            status: g.nodes.length ? "ok" : "no_match",
+            data: { ...g, nodes: g.nodes.map((n) => ({ ...noteSource(n), title: n.title, type: n.type, status: n.status })) },
+          },
+        };
       });
     },
   );
@@ -655,7 +681,8 @@ export function createVaultMcpServer(
           olderThanDays: args.older_than_days,
           dryRun: args.dry_run,
         });
-        return { content: [{ type: "text", text: formatMaintainCompact(res) }] };
+        const { dbPath, vaultRoot, ...data } = res;
+        return { content: [{ type: "text", text: formatMaintainCompact(res) }], structuredContent: { data } };
       });
     },
   );
@@ -870,5 +897,6 @@ export function createVaultMcpServer(
     }),
   );
 
+  server.configureToolDiscovery();
   return server;
 }

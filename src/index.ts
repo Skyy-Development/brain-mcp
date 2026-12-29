@@ -6,6 +6,7 @@ export * from "./core/parser.js";
 export * from "./core/fs-atomic.js";
 export * from "./core/templates.js";
 export * from "./store/db.js";
+export * from "./store/backup.js";
 export * from "./store/indexer.js";
 export * from "./store/search.js";
 export * from "./store/graph.js";

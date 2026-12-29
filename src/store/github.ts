@@ -57,7 +57,7 @@ export interface GitHubSnapshotResult {
 
 export function getGitHubConfig(opts?: { token?: string; apiBase?: string }): GitHubConfig {
   const token =
-    (opts?.token ?? process.env.VAULT_GITHUB_TOKEN ?? process.env.GITHUB_TOKEN ?? "").trim() || null;
+    (opts?.token ?? (process.env.VAULT_GITHUB_TOKEN?.trim() || process.env.GITHUB_TOKEN || "")).trim() || null;
   const rawBase = (opts?.apiBase ?? process.env.GITHUB_API_URL ?? DEFAULT_API_BASE).trim();
   const apiBase = (rawBase || DEFAULT_API_BASE).replace(/\/+$/, "");
   return { token, apiBase };

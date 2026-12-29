@@ -71,6 +71,39 @@ interface CollabJsonPayload {
   warnings?: string[];
 }
 
+function collabMetadata(payload: CollabJsonPayload) {
+  // Keep the original text/JSON response intact. Bound the additional
+  // metadata when a lease or conflict spans many resources.
+  let truncated = false;
+  const limit = <T>(items: T[], max = 100): T[] => {
+    if (items.length > max) truncated = true;
+    return items.slice(0, max);
+  };
+  const preview = (value: string) => {
+    if (value.length > 240) truncated = true;
+    return value.slice(0, 240);
+  };
+  const handoff = (h: HandoffRecord) => ({
+    ...h,
+    summary: preview(h.summary),
+    files: limit(h.files, 30),
+    nextActions: limit(h.nextActions, 3).map(preview),
+    blockers: limit(h.blockers, 3).map(preview),
+  });
+  const data = {
+    ...payload,
+    claimCount: payload.claims.length,
+    conflictCount: payload.conflicts.length,
+    claims: limit(payload.claims).map((c) => ({ ...c, intent: preview(c.intent) })),
+    conflicts: limit(payload.conflicts).map((c) => ({ ...c, intent: preview(c.intent) })),
+    handoff: payload.handoff && handoff(payload.handoff),
+    handoffs: payload.handoffs.map(handoff),
+    ...(payload.released_ids && { released_ids: limit(payload.released_ids), released_count: payload.released_ids.length }),
+    ...(payload.warnings && { warnings: payload.warnings.map(preview) }),
+  };
+  return { status: payload.ok ? "ok" : "conflict", action: payload.action, truncated, data };
+}
+
 export function registerCollabToolPack(ctx: ToolPackContext): void {
   const { server, engine, mutating, runLogged } = ctx;
 
@@ -107,7 +140,9 @@ export function registerCollabToolPack(ctx: ToolPackContext): void {
         files: z.array(z.string()).max(30).optional(),
         next_actions: z.array(z.string()).max(20).optional(),
         blockers: z.array(z.string()).max(20).optional(),
-        release_claims: z.boolean().optional(),
+        release_claims: z.boolean().optional().describe(
+          "Release sender claims in the handoff's project/repo. An explicit lease_id selects the lease, otherwise files select matching file claims. Omitting both releases all claims in scope.",
+        ),
         claim_files: z.boolean().optional(),
         status: z.enum(["open", "accepted", "all"]).optional(),
         force: z.boolean().optional(),
@@ -133,13 +168,18 @@ export function registerCollabToolPack(ctx: ToolPackContext): void {
         .filter(Boolean)
         .join(" ");
 
-      let rawJsonPayload: string | null = null;
-      const jsonText = (payload: CollabJsonPayload) => {
-        rawJsonPayload = JSON.stringify(payload);
-        return { content: [{ type: "text" as const, text: rawJsonPayload }] };
+      const reply = (fields: Partial<CollabJsonPayload>, text: string): ToolTextResult => {
+        const payload: CollabJsonPayload = {
+          ok: true, action: args.action, lease_id: null, rev: null, commit_sha: null,
+          claims: [], conflicts: [], handoff: null, handoffs: [], ...fields,
+        };
+        return {
+          content: [{ type: "text", text: asJson ? JSON.stringify(payload) : text }],
+          structuredContent: collabMetadata(payload),
+        };
       };
 
-      const result = await runLogged<ToolTextResult>("vault_collab", detail, () => {
+      return runLogged("vault_collab", detail, () => {
         if (args.action === "claim") {
           if (!args.agent_id?.trim()) {
             throw new Error('vault_collab(action="claim") requires agent_id.');
@@ -167,27 +207,22 @@ export function registerCollabToolPack(ctx: ToolPackContext): void {
           });
 
           const firstClaim = res.claims[0];
-          if (asJson) {
-            return jsonText({
-              ok: res.ok,
-              action: "claim",
-              lease_id: res.leaseId,
-              rev: firstClaim ? firstClaim.rev : null,
-              commit_sha: firstClaim ? firstClaim.commitSha : null,
-              claims: res.claims,
-              conflicts: res.conflicts,
-              handoff: null,
-              handoffs: [],
-              ...(res.warnings.length > 0 ? { warnings: res.warnings } : {}),
-            });
-          }
+          const payload = {
+            ok: res.ok,
+            lease_id: res.leaseId,
+            rev: firstClaim ? firstClaim.rev : null,
+            commit_sha: firstClaim ? firstClaim.commitSha : null,
+            claims: res.claims,
+            conflicts: res.conflicts,
+            ...(res.warnings.length > 0 ? { warnings: res.warnings } : {}),
+          };
 
           if (!res.ok) {
             const lines = [
               `CONFLICT (${res.conflicts.length}) — claim rejected for agent_id=${args.agent_id.trim()}. Pass force=true to preempt.`,
               ...formatConflictLines(res.conflicts),
             ];
-            return { content: [{ type: "text", text: lines.join("\n") }] };
+            return reply(payload, lines.join("\n"));
           }
 
           const head = [
@@ -203,58 +238,33 @@ export function registerCollabToolPack(ctx: ToolPackContext): void {
           if (res.warnings.length > 0) {
             lines.push(`WARN: ${res.warnings.join(" | ")}`);
           }
-          return { content: [{ type: "text", text: lines.join("\n") }] };
+          return reply(payload, lines.join("\n"));
         }
 
         if (args.action === "release") {
-          if (
-            !args.id?.trim() &&
-            !args.lease_id?.trim() &&
-            !args.agent_id?.trim() &&
-            !args.resource?.trim()
-          ) {
-            throw new Error(
-              'vault_collab(action="release") requires id, lease_id, agent_id, or resource.',
-            );
-          }
           const res = releaseClaim(engine.vdb, engine.config.vaultRoot, {
             id: args.id,
             leaseId: args.lease_id,
             agentId: args.agent_id,
             resource: args.resource,
+            resources: args.resources,
             project: args.project,
             repoRoot: args.repo_root,
             expectedRev: args.expected_rev,
           });
 
           const primaryLease = args.lease_id?.trim() || res.leaseIds[0] || null;
-          if (asJson) {
-            return jsonText({
-              ok: true,
-              action: "release",
-              lease_id: primaryLease,
-              rev: res.rev,
-              commit_sha: null,
-              claims: [],
-              conflicts: [],
-              handoff: null,
-              handoffs: [],
-              released_count: res.releasedCount,
-              released_ids: res.ids,
-            });
-          }
+          const payload = {
+            lease_id: primaryLease,
+            rev: res.rev,
+            released_count: res.releasedCount,
+            released_ids: res.ids,
+          };
 
           const leaseTail = primaryLease ? ` lease_id=${primaryLease}` : "";
           const revTail = res.rev !== null ? ` rev=${res.rev}` : "";
           const idTail = res.ids.length > 0 ? ` [${res.ids.join(", ")}]` : "";
-          return {
-            content: [
-              {
-                type: "text",
-                text: `RELEASED ${res.releasedCount} claim(s)${leaseTail}${revTail}${idTail}`,
-              },
-            ],
-          };
+          return reply(payload, `RELEASED ${res.releasedCount} claim(s)${leaseTail}${revTail}${idTail}`);
         }
 
         if (args.action === "renew") {
@@ -272,19 +282,12 @@ export function registerCollabToolPack(ctx: ToolPackContext): void {
           });
           syncCollabMarkdown(engine.vdb.db, engine.config.vaultRoot);
 
-          if (asJson) {
-            return jsonText({
-              ok: true,
-              action: "renew",
-              lease_id: res.leaseId,
-              rev: res.rev,
-              commit_sha: res.commitSha,
-              claims: res.claims,
-              conflicts: [],
-              handoff: null,
-              handoffs: [],
-            });
-          }
+          const payload = {
+            lease_id: res.leaseId,
+            rev: res.rev,
+            commit_sha: res.commitSha,
+            claims: res.claims,
+          };
 
           if (res.claims.length === 1) {
             const text = [
@@ -298,7 +301,7 @@ export function registerCollabToolPack(ctx: ToolPackContext): void {
             ]
               .filter(Boolean)
               .join(" ");
-            return { content: [{ type: "text", text }] };
+            return reply(payload, text);
           }
 
           const head = [
@@ -311,7 +314,7 @@ export function registerCollabToolPack(ctx: ToolPackContext): void {
             .filter(Boolean)
             .join(" ");
           const lines = [head, ...res.claims.map((c) => formatClaimLine(c, false))];
-          return { content: [{ type: "text", text: lines.join("\n") }] };
+          return reply(payload, lines.join("\n"));
         }
 
         if (args.action === "claims") {
@@ -322,28 +325,19 @@ export function registerCollabToolPack(ctx: ToolPackContext): void {
             repoRoot: args.repo_root,
           });
 
-          if (asJson) {
-            return jsonText({
-              ok: true,
-              action: "claims",
-              lease_id: args.lease_id?.trim() || null,
-              rev: null,
-              commit_sha: null,
-              claims,
-              conflicts: [],
-              handoff: null,
-              handoffs: [],
-            });
-          }
+          const payload = {
+            lease_id: args.lease_id?.trim() || null,
+            claims,
+          };
 
           if (claims.length === 0) {
-            return { content: [{ type: "text", text: "CLAIMS 0 active" }] };
+            return reply(payload, "CLAIMS 0 active");
           }
           const lines = [
             `CLAIMS ${claims.length} active`,
             ...claims.map((c) => formatClaimLine(c, true)),
           ];
-          return { content: [{ type: "text", text: lines.join("\n") }] };
+          return reply(payload, lines.join("\n"));
         }
 
         if (args.action === "check_conflict") {
@@ -361,36 +355,20 @@ export function registerCollabToolPack(ctx: ToolPackContext): void {
             resources,
           });
 
-          if (asJson) {
-            return jsonText({
-              ok: !res.hasConflict,
-              action: "check_conflict",
-              lease_id: null,
-              rev: null,
-              commit_sha: null,
-              claims: [],
-              conflicts: res.conflicts,
-              handoff: null,
-              handoffs: [],
-              has_conflict: res.hasConflict,
-            });
-          }
+          const payload = {
+            ok: !res.hasConflict,
+            conflicts: res.conflicts,
+            has_conflict: res.hasConflict,
+          };
 
           if (res.hasConflict) {
             const lines = [
               `CONFLICT (${res.conflicts.length}) detected`,
               ...formatConflictLines(res.conflicts),
             ];
-            return { content: [{ type: "text", text: lines.join("\n") }] };
+            return reply(payload, lines.join("\n"));
           }
-          return {
-            content: [
-              {
-                type: "text",
-                text: `CLEAR 0 conflicts (${resources.join(", ")})`,
-              },
-            ],
-          };
+          return reply(payload, `CLEAR 0 conflicts (${resources.join(", ")})`);
         }
 
         if (args.action === "handoff") {
@@ -416,21 +394,14 @@ export function registerCollabToolPack(ctx: ToolPackContext): void {
           });
           const h = res.handoff;
 
-          if (asJson) {
-            return jsonText({
-              ok: true,
-              action: "handoff",
-              lease_id: args.lease_id?.trim() || null,
-              rev: h.rev,
-              commit_sha: h.commitSha,
-              claims: [],
-              conflicts: [],
-              handoff: h,
-              handoffs: [],
-              released_ids: res.releasedClaimIds,
-              ...(res.warnings.length > 0 ? { warnings: res.warnings } : {}),
-            });
-          }
+          const payload = {
+            lease_id: args.lease_id?.trim() || null,
+            rev: h.rev,
+            commit_sha: h.commitSha,
+            handoff: h,
+            released_ids: res.releasedClaimIds,
+            ...(res.warnings.length > 0 ? { warnings: res.warnings } : {}),
+          };
 
           const head = [
             `HANDOFF_CREATED [${h.id}] ${h.fromAgent} -> ${h.toAgent}`,
@@ -453,7 +424,7 @@ export function registerCollabToolPack(ctx: ToolPackContext): void {
           if (res.warnings.length > 0) {
             lines.push(`WARN: ${res.warnings.join(" | ")}`);
           }
-          return { content: [{ type: "text", text: lines.join("\n") }] };
+          return reply(payload, lines.join("\n"));
         }
 
         if (args.action === "accept_handoff") {
@@ -473,26 +444,22 @@ export function registerCollabToolPack(ctx: ToolPackContext): void {
           });
           const h = res.handoff;
 
-          if (asJson) {
-            return jsonText({
-              ok: res.ok,
-              action: "accept_handoff",
-              lease_id: res.leaseId,
-              rev: h.rev,
-              commit_sha: h.commitSha,
-              claims: res.claims,
-              conflicts: res.conflicts,
-              handoff: h,
-              handoffs: [],
-            });
-          }
+          const payload = {
+            ok: res.ok,
+            lease_id: res.leaseId,
+            rev: h.rev,
+            commit_sha: h.commitSha,
+            claims: res.claims,
+            conflicts: res.conflicts,
+            handoff: h,
+          };
 
           if (!res.ok) {
             const lines = [
               `CONFLICT (${res.conflicts.length}) — handoff [${h.id}] left open (rev=${h.rev}); auto-claim rejected for agent_id=${args.agent_id.trim()}.`,
               ...formatConflictLines(res.conflicts),
             ];
-            return { content: [{ type: "text", text: lines.join("\n") }] };
+            return reply(payload, lines.join("\n"));
           }
 
           const head = [
@@ -516,7 +483,7 @@ export function registerCollabToolPack(ctx: ToolPackContext): void {
               `claimed: ${res.claims.map((c) => `[${c.id}] ${c.resource}`).join(", ")}`,
             );
           }
-          return { content: [{ type: "text", text: lines.join("\n") }] };
+          return reply(payload, lines.join("\n"));
         }
 
         // action === "handoffs"
@@ -528,22 +495,12 @@ export function registerCollabToolPack(ctx: ToolPackContext): void {
           toAgent: args.to_agent,
         });
 
-        if (asJson) {
-          return jsonText({
-            ok: true,
-            action: "handoffs",
-            lease_id: null,
-            rev: null,
-            commit_sha: null,
-            claims: [],
-            conflicts: [],
-            handoff: null,
-            handoffs: items,
-          });
-        }
+        const payload = {
+          handoffs: items,
+        };
 
         if (items.length === 0) {
-          return { content: [{ type: "text", text: `HANDOFFS 0 (${status})` }] };
+          return reply(payload, `HANDOFFS 0 (${status})`);
         }
         const lines = [
           `HANDOFFS ${items.length} (${status})`,
@@ -570,14 +527,8 @@ export function registerCollabToolPack(ctx: ToolPackContext): void {
             return extras.length > 0 ? `${head}\n  ${extras.join(" | ")}` : head;
           }),
         ];
-        return { content: [{ type: "text", text: lines.join("\n") }] };
+        return reply(payload, lines.join("\n"));
       });
-
-      // Keep format="json" strictly machine-parseable even if runLogged attaches a refresh banner
-      if (asJson && !result.isError && rawJsonPayload !== null) {
-        return { content: [{ type: "text", text: rawJsonPayload }] };
-      }
-      return result;
     },
   );
 }

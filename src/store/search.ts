@@ -108,11 +108,11 @@ export function getTagsMap(db: DatabaseSync, noteIds?: string[]): Map<string, st
   const map = new Map<string, string[]>();
   let rows: Array<{ note_id: string; tag: string }>;
 
-  if (noteIds && noteIds.length > 0) {
-    const placeholders = noteIds.map(() => "?").join(", ");
+  if (noteIds) {
+    if (noteIds.length === 0) return map;
     rows = db
-      .prepare(`SELECT note_id, tag FROM note_tags WHERE note_id IN (${placeholders}) ORDER BY tag`)
-      .all(...noteIds) as Array<{ note_id: string; tag: string }>;
+      .prepare("SELECT note_id, tag FROM note_tags WHERE note_id IN (SELECT value FROM json_each(?)) ORDER BY tag")
+      .all(JSON.stringify(noteIds)) as Array<{ note_id: string; tag: string }>;
   } else {
     rows = db
       .prepare("SELECT note_id, tag FROM note_tags ORDER BY tag")
@@ -168,7 +168,7 @@ export function listAllNotes(
 
   const where = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
   const rows = db
-    .prepare(`SELECT * FROM notes ${where} ORDER BY updated_at DESC`)
+    .prepare(`SELECT * FROM notes ${where} ORDER BY updated_at DESC, rowid DESC`)
     .all(...params) as unknown as RawNoteRow[];
 
   const tagsMap = getTagsMap(
@@ -214,12 +214,7 @@ export function getNoteSections(db: DatabaseSync, noteId: string): SectionRecord
  * characters (C++, foo-bar, quotes, slashes) never throw SQLite syntax errors.
  */
 export function buildFtsMatchQuery(rawQuery: string, operator: "AND" | "OR" = "AND", prefix = false): string {
-  const tokens = rawQuery
-    .toLowerCase()
-    .replace(/[^a-z0-9_\u00c0-\u024f]+/g, " ")
-    .trim()
-    .split(/\s+/)
-    .filter((t) => t.length >= 2);
+  const tokens = rawQuery.toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? [];
 
   if (tokens.length === 0) return "";
   return tokens
@@ -280,13 +275,16 @@ export function searchVaultNotes(db: DatabaseSync, opts: SearchOptions): SearchR
       clauses.push(`${alias}.status = ?`);
       params.push(opts.status);
     }
-    if (opts.tags && opts.tags.length > 0) {
-      const normTags = opts.tags.map((t) => t.toLowerCase().replace(/^#/, ""));
-      const placeholders = normTags.map(() => "?").join(", ");
+    const tags = opts.tags?.map((t) => t.trim().toLowerCase().replace(/^#/, "")).filter(Boolean);
+    if (tags?.length) {
       clauses.push(
-        `${alias}.id IN (SELECT note_id FROM note_tags WHERE tag IN (${placeholders}))`,
+        `${alias}.id IN (SELECT note_id FROM note_tags WHERE tag IN (SELECT value FROM json_each(?)))`,
       );
-      params.push(...normTags);
+      params.push(JSON.stringify(tags));
+    }
+    if (excludeSet.size) {
+      clauses.push(`${alias}.id NOT IN (SELECT value FROM json_each(?))`);
+      params.push(JSON.stringify([...excludeSet]));
     }
     return { clauses, params };
   };
@@ -308,18 +306,15 @@ export function searchVaultNotes(db: DatabaseSync, opts: SearchOptions): SearchR
     }
     const where = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
     const rows = db
-      .prepare(`SELECT n.* FROM notes n ${where} ORDER BY n.updated_at DESC`)
-      .all(...params) as unknown as RawNoteRow[];
-
-    const filtered = rows.filter((r) => !excludeSet.has(r.id));
-    const sliced = filtered.slice(0, limit);
+      .prepare(`SELECT n.*, count(*) OVER () AS total FROM notes n ${where} ORDER BY n.updated_at DESC LIMIT ?`)
+      .all(...params, limit) as unknown as Array<RawNoteRow & { total: number }>;
     const tagsMap = getTagsMap(
       db,
-      sliced.map((r) => r.id),
+      rows.map((r) => r.id),
     );
     return {
-      totalMatched: filtered.length,
-      hits: sliced.map((r) => ({
+      totalMatched: rows[0]?.total ?? 0,
+      hits: rows.map((r) => ({
         note: mapNoteRow(r, tagsMap.get(r.id) ?? []),
         score: 1.0,
         snippet: r.tldr,
@@ -345,11 +340,12 @@ export function searchVaultNotes(db: DatabaseSync, opts: SearchOptions): SearchR
     }
   }
 
+  let totalMatched = 0;
   const runFts = (matchExpr: string): Array<RawNoteRow & { bm25_score: number; snippet_text: string }> => {
     if (!matchExpr) return [];
     const { clauses, params } = buildFilterClauses("n");
     const extraWhere = clauses.length > 0 ? `AND ${clauses.join(" AND ")}` : "";
-    const fetchCap = Math.min(40, limit + excludeSet.size + 6);
+    const fetchCap = limit + 6;
 
     // Compute BM25 + LIMIT before snippet extraction so SQLite only scans top-K docs
     const sql = `
@@ -375,9 +371,19 @@ export function searchVaultNotes(db: DatabaseSync, opts: SearchOptions): SearchR
       WHERE notes_fts MATCH ?
       ORDER BY th.bm25_score ASC
     `;
-    return db.prepare(sql).all(matchExpr, ...params, fetchCap, matchExpr) as unknown as Array<
+    const matches = db.prepare(sql).all(matchExpr, ...params, fetchCap, matchExpr) as unknown as Array<
       RawNoteRow & { bm25_score: number; snippet_text: string }
     >;
+    // Keep expensive snippet extraction bounded while reporting the true count.
+    totalMatched = matches.length;
+    if (matches.length === fetchCap) {
+      const row = db.prepare(
+        `SELECT count(*) AS total FROM notes_fts JOIN notes n ON n.id = notes_fts.note_id
+         WHERE notes_fts MATCH ? ${extraWhere}`,
+      ).get(matchExpr, ...params) as { total: number };
+      totalMatched = row.total;
+    }
+    return matches;
   };
 
   // Try strict AND match first; fall back to prefix AND, then relaxed OR for high recall
@@ -389,10 +395,9 @@ export function searchVaultNotes(db: DatabaseSync, opts: SearchOptions): SearchR
     rows = runFts(buildFtsMatchQuery(opts.query, "OR", true));
   }
 
-  const filtered = rows.filter((r) => !excludeSet.has(r.id));
   const tagsMap = getTagsMap(
     db,
-    filtered.map((r) => r.id),
+    rows.map((r) => r.id),
   );
 
   // Convert SQLite BM25 (more negative = better) into positive score with lifecycle boosts
@@ -403,7 +408,7 @@ export function searchVaultNotes(db: DatabaseSync, opts: SearchOptions): SearchR
       .filter((t) => t.length >= 2),
   );
 
-  const scored: SearchHit[] = filtered.map((r) => {
+  const scored: SearchHit[] = rows.map((r) => {
     const tags = tagsMap.get(r.id) ?? [];
     const baseBm25 = Math.abs(r.bm25_score);
     let boost = 1.0;
@@ -427,7 +432,7 @@ export function searchVaultNotes(db: DatabaseSync, opts: SearchOptions): SearchR
   scored.sort((a, b) => b.score - a.score);
 
   return {
-    totalMatched: scored.length,
+    totalMatched,
     hits: scored.slice(0, limit),
   };
 }

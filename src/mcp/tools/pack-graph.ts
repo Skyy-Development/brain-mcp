@@ -257,7 +257,17 @@ export function registerGraphToolPack(ctx: ToolPackContext): void {
           toId: args.to_id,
           maxHops: args.max_hops,
         });
-        return { content: [{ type: "text" as const, text: formatPathResult(res) }] };
+        return {
+          structuredContent: {
+            status: res.found ? "ok" : "no_match",
+            data: {
+              found: res.found, fromId: res.from.id, toId: res.to.id,
+              hops: res.found ? res.hops : null, maxHops: res.maxHops,
+              steps: res.steps.map(({ fromId, toId, direction, relation }) => ({ fromId, toId, direction, relation })),
+            },
+          },
+          content: [{ type: "text" as const, text: formatPathResult(res) }],
+        };
       });
     },
   );
@@ -324,7 +334,19 @@ export function registerGraphToolPack(ctx: ToolPackContext): void {
           }
         }
 
+        const items = res.recommendations.map(({ note, score, sharedTags, commonNeighbors, ftsScore }) => ({
+          id: note.id, rev: note.rev, score, ftsScore,
+          sharedTagCount: sharedTags.length, commonNeighborCount: commonNeighbors.length,
+        }));
         return {
+          structuredContent: {
+            status: items.length ? "ok" : "no_match",
+            data: {
+              anchorId: res.anchor?.id ?? null,
+              excludedDirectLinks: res.excludedDirectLinks,
+              items, autoLinked,
+            },
+          },
           content: [{ type: "text" as const, text: formatRelatedResult(res, autoLinked) }],
         };
       });
@@ -355,22 +377,36 @@ export function registerGraphToolPack(ctx: ToolPackContext): void {
         .join(" ");
 
       return runLogged("vault_projects", detail, () => {
-        let text: string;
-        if (view === "tags") {
-          text = formatTagsView(getTagTaxonomy(engine.vdb.db, { limit: args.limit }));
-        } else if (view === "recent") {
-          text = formatRecentView(getRecentActiveNotes(engine.vdb.db, { limit: args.limit }));
-        } else if (view === "stale") {
-          text = formatStaleView(
-            getStaleActiveNotes(engine.vdb.db, {
-              staleDays: args.stale_days,
-              limit: args.limit,
-            }),
-          );
-        } else {
-          text = formatProjectsView(getProjectsPortfolio(engine.vdb.db, { limit: args.limit }));
+        function result(text: string, items: unknown[], total: number, extra?: Record<string, unknown>) {
+          return {
+            structuredContent: {
+              status: items.length ? "ok" : "no_match",
+              truncated: items.length < total,
+              data: { view, total, items, ...extra },
+            },
+            content: [{ type: "text" as const, text }],
+          };
         }
-        return { content: [{ type: "text" as const, text }] };
+        const options = { limit: args.limit };
+        if (view === "tags") {
+          const res = getTagTaxonomy(engine.vdb.db, options);
+          return result(formatTagsView(res), res.tags, res.totalUniqueTags);
+        }
+        if (view === "recent") {
+          const res = getRecentActiveNotes(engine.vdb.db, options);
+          const items = res.notes.map(({ id, rev, project, updatedAt }) => ({ id, rev, project, updatedAt }));
+          return result(formatRecentView(res), items, res.totalActive);
+        }
+        if (view === "stale") {
+          const res = getStaleActiveNotes(engine.vdb.db, { ...options, staleDays: args.stale_days });
+          const items = res.items.map(({ note, ageDays }) => ({
+            id: note.id, rev: note.rev, project: note.project, ageDays,
+          }));
+          return result(formatStaleView(res), items, res.totalStale, { staleDays: res.staleDays });
+        }
+        const res = getProjectsPortfolio(engine.vdb.db, options);
+        const { projects, totalProjects, ...globalCounts } = res;
+        return result(formatProjectsView(res), projects, totalProjects, globalCounts);
       });
     },
   );
@@ -406,7 +442,18 @@ export function registerGraphToolPack(ctx: ToolPackContext): void {
           archiveSource: args.archive_source,
           dryRun: args.dry_run,
         });
-        return { content: [{ type: "text" as const, text: formatMergeResult(res) }] };
+        return {
+          structuredContent: {
+            data: {
+              dryRun: res.dryRun, sourceId: res.source.id, targetId: res.target.id,
+              sourceRev: res.sourceRevAfter, targetRev: res.targetRevAfter,
+              archiveSource: res.archiveSource, archivedPath: res.archivedPath,
+              addedTagCount: res.addedTags.length, uniqueSectionCount: res.uniqueSections.length,
+              skippedHeadingCount: res.skippedHeadings.length, backlinkCount: res.backlinks.length,
+            },
+          },
+          content: [{ type: "text" as const, text: formatMergeResult(res) }],
+        };
       });
     },
   );

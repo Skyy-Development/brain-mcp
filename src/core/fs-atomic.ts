@@ -20,7 +20,11 @@ function sleepSync(ms: number): void {
  * Atomic file write (write .tmp -> fsync -> rename) with Windows EPERM/EBUSY
  * retry backoff so concurrent readers/antivirus never cause partial reads.
  */
-export function atomicWriteFileSync(targetPath: string, content: string): void {
+export function atomicWriteFileSync(
+  targetPath: string,
+  content: string,
+  options?: { exclusive?: boolean; mode?: number },
+): void {
   const dir = path.dirname(targetPath);
   fs.mkdirSync(dir, { recursive: true });
 
@@ -28,8 +32,10 @@ export function atomicWriteFileSync(targetPath: string, content: string): void {
   const tmpPath = `${targetPath}.${suffix}`;
 
   let fd: number | null = null;
+  let created = false;
   try {
-    fd = fs.openSync(tmpPath, "w", 0o644);
+    fd = fs.openSync(tmpPath, "wx", options?.mode ?? 0o644);
+    created = true;
     fs.writeFileSync(fd, content, "utf8");
     fs.fsyncSync(fd);
     fs.closeSync(fd);
@@ -38,7 +44,9 @@ export function atomicWriteFileSync(targetPath: string, content: string): void {
     const maxRetries = 6;
     for (let attempt = 0; attempt < maxRetries; attempt++) {
       try {
-        fs.renameSync(tmpPath, targetPath);
+        // Publish new notes without clobbering a file created by an external editor.
+        if (options?.exclusive) fs.linkSync(tmpPath, targetPath);
+        else fs.renameSync(tmpPath, targetPath);
         return;
       } catch (err) {
         const code = (err as NodeJS.ErrnoException).code;
@@ -57,7 +65,7 @@ export function atomicWriteFileSync(targetPath: string, content: string): void {
         // ignore close failure
       }
     }
-    if (fs.existsSync(tmpPath)) {
+    if (created && fs.existsSync(tmpPath)) {
       try {
         fs.unlinkSync(tmpPath);
       } catch {
