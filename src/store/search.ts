@@ -137,6 +137,39 @@ export function getNoteByIdOrPath(db: DatabaseSync, idOrPath: string): NoteRecor
   return mapNoteRow(row, tags);
 }
 
+/** Batch hydrate known note IDs, including tags, without path alias lookups or
+ * a per-note SQLite statement. Always reads current rows; no cross-call cache. */
+export function getNotesByIds(db: DatabaseSync, noteIds: Iterable<string>): Map<string, NoteRecord> {
+  const ids = [...new Set(noteIds)];
+  if (ids.length === 0) return new Map();
+  const rows = db.prepare(
+    "SELECT * FROM notes WHERE id IN (SELECT value FROM json_each(?))",
+  ).all(JSON.stringify(ids)) as unknown as RawNoteRow[];
+  const tags = getTagsMap(db, rows.map((row) => row.id));
+  return new Map(rows.map((row) => [row.id, mapNoteRow(row, tags.get(row.id) ?? [])]));
+}
+
+/** Only the fields used for ranking a brief; avoid loading large note summaries
+ * and tags for every note in the vault before choosing the handful to serve. */
+export interface BriefCandidate {
+  id: string;
+  type: NoteType;
+  status: NoteStatus;
+  updated_at: string;
+  memory_tier: string | null;
+}
+
+export function listBriefCandidates(db: DatabaseSync, project?: string): BriefCandidate[] {
+  const normProject = normalizeProjectSlug(project);
+  const projectClause = normProject ? "AND (LOWER(n.project) = ? OR LOWER(n.project) = LOWER(?))" : "";
+  return db.prepare(
+    `SELECT n.id, n.type, n.status, n.updated_at, m.memory_tier
+     FROM notes n LEFT JOIN memory_state m ON m.note_id = n.id
+     WHERE n.is_archived = 0 AND n.status != 'superseded' ${projectClause}
+     ORDER BY n.updated_at DESC, n.rowid DESC`,
+  ).all(...(normProject ? [normProject, project!.trim()] : [])) as unknown as BriefCandidate[];
+}
+
 export function listAllNotes(
   db: DatabaseSync,
   filter?: {
@@ -347,31 +380,26 @@ export function searchVaultNotes(db: DatabaseSync, opts: SearchOptions): SearchR
     const extraWhere = clauses.length > 0 ? `AND ${clauses.join(" AND ")}` : "";
     const fetchCap = limit + 6;
 
-    // Compute BM25 + LIMIT before snippet extraction so SQLite only scans top-K docs
+    // Let FTS5 sort by its auxiliary rank column. `ORDER BY bm25(...)` uses a
+    // temporary SQL B-tree and the earlier top-hits CTE ran MATCH twice.
+    // The rank constraint preserves the exact BM25 weights but enables the
+    // virtual table's ORDER BY optimization (pushing LIMIT into the ranked
+    // iteration). Metadata filters still run before LIMIT and snippets are
+    // hydrated only for returned rows. The separate count remains exact.
     const sql = `
-      WITH top_hits AS (
-        SELECT
-          notes_fts.rowid AS fts_rowid,
-          n.id AS matched_id,
-          bm25(notes_fts, 0.0, 6.0, 4.0, 4.0, 3.0, 2.0, 1.0) AS bm25_score
-        FROM notes_fts
-        JOIN notes n ON n.id = notes_fts.note_id
-        WHERE notes_fts MATCH ?
-        ${extraWhere}
-        ORDER BY bm25_score ASC
-        LIMIT ?
-      )
       SELECT
         n.*,
-        th.bm25_score,
+        rank AS bm25_score,
         snippet(notes_fts, -1, '[', ']', '...', 18) AS snippet_text
-      FROM top_hits th
-      JOIN notes n ON n.id = th.matched_id
-      JOIN notes_fts ON notes_fts.rowid = th.fts_rowid
+      FROM notes_fts
+      JOIN notes n ON n.id = notes_fts.note_id
       WHERE notes_fts MATCH ?
-      ORDER BY th.bm25_score ASC
+      AND rank MATCH 'bm25(0.0, 6.0, 4.0, 4.0, 3.0, 2.0, 1.0)'
+      ${extraWhere}
+      ORDER BY rank ASC
+      LIMIT ?
     `;
-    const matches = db.prepare(sql).all(matchExpr, ...params, fetchCap, matchExpr) as unknown as Array<
+    const matches = db.prepare(sql).all(matchExpr, ...params, fetchCap) as unknown as Array<
       RawNoteRow & { bm25_score: number; snippet_text: string }
     >;
     // Keep expensive snippet extraction bounded while reporting the true count.
@@ -462,11 +490,17 @@ export function findNearDuplicateNote(
   const targetTokens = tokenizeSet(`${title} ${tldr}`);
   if (targetTokens.size < 2) return null;
 
-  const candidates = listAllNotes(db, { includeArchived: false });
-  let best: { note: NoteRecord; similarity: number } | null = null;
+  // Compare small title/TLDR projections first. The uniqueness check is on
+  // every regular write; the caller only needs full metadata for the winning
+  // duplicate, not every note's sections summary and tag list.
+  const candidates = db.prepare(
+    `SELECT id, title, tldr FROM notes WHERE is_archived = 0 AND status != 'superseded'
+     ORDER BY updated_at DESC, rowid DESC`,
+  ).iterate() as Iterable<{ id: string; title: string; tldr: string }>;
+  let best: { id: string; similarity: number } | null = null;
 
   for (const cand of candidates) {
-    if (cand.id === excludeId || cand.status === "superseded") continue;
+    if (cand.id === excludeId) continue;
     const candTokens = tokenizeSet(`${cand.title} ${cand.tldr}`);
     if (candTokens.size === 0) continue;
 
@@ -478,9 +512,11 @@ export function findNearDuplicateNote(
     const jaccard = union > 0 ? intersection / union : 0;
 
     if (jaccard >= threshold && (!best || jaccard > best.similarity)) {
-      best = { note: cand, similarity: Math.round(jaccard * 100) / 100 };
+      best = { id: cand.id, similarity: Math.round(jaccard * 100) / 100 };
     }
   }
 
-  return best;
+  if (!best) return null;
+  const note = getNotesByIds(db, [best.id]).get(best.id);
+  return note ? { note, similarity: best.similarity } : null;
 }

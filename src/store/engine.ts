@@ -42,7 +42,6 @@ import { VaultDatabase } from "./db.js";
 import {
   CognitiveTracker,
   getBrainEvolutionStatus,
-  getMemoryStateMap,
   listActiveSynapses,
   runSleepConsolidation,
   spreadActivation,
@@ -65,7 +64,9 @@ import {
 import {
   findNearDuplicateNote,
   getNoteByIdOrPath,
+  getNotesByIds,
   getNoteSections,
+  listBriefCandidates,
   listAllNotes,
   matchesNoteFilters,
   normalizeProjectSlug,
@@ -355,19 +356,23 @@ export class VaultEngine {
     const picked: NoteRecord[] = [];
     const seen = new Set<string>(excludeSet);
 
-    const addCandidate = (n: NoteRecord | undefined) => {
-      if (!n || seen.has(n.id) || n.isArchived || n.status === "superseded") return;
+    const inScope = (n: NoteRecord, allowGlobal = false) =>
+      !normProject || normalizeProjectSlug(n.project) === normProject || (allowGlobal && n.project === null);
+    const addCandidate = (n: NoteRecord | undefined, allowGlobal = false) => {
+      if (!n || seen.has(n.id) || n.isArchived || n.status === "superseded" || !inScope(n, allowGlobal)) return;
       seen.add(n.id);
       picked.push(n);
     };
 
-    const activeNotes = listAllNotes(this.vdb.db, {
-      project: normProject,
-      includeArchived: false,
-    }).filter((n) => n.status !== "superseded");
+    const activeNotes = listBriefCandidates(this.vdb.db, normProject);
 
     // Put the current handoff ahead of verbose pinned notes and older context.
-    const checkpoint = activeNotes.find((n) => n.type === "checkpoint" && !seen.has(n.id));
+    const checkpointCandidate = activeNotes.find((n) => n.type === "checkpoint" && !seen.has(n.id));
+    const hydratedCheckpoint = checkpointCandidate
+      ? getNotesByIds(this.vdb.db, [checkpointCandidate.id]).get(checkpointCandidate.id)
+      : undefined;
+    const checkpoint = hydratedCheckpoint && inScope(hydratedCheckpoint) && !hydratedCheckpoint.isArchived &&
+      hydratedCheckpoint.status !== "superseded" && hydratedCheckpoint.type === "checkpoint" ? hydratedCheckpoint : undefined;
     addCandidate(checkpoint);
 
     // Always-on pinned core notes
@@ -378,15 +383,15 @@ export class VaultEngine {
           : "SELECT note_id FROM pins ORDER BY pinned_at DESC",
       )
       .all(...(normProject ? [normProject] : [])) as Array<{ note_id: string }>;
+    const pinnedNotes = getNotesByIds(this.vdb.db, pinnedRows.map((row) => row.note_id));
     for (const pr of pinnedRows) {
-      const pn = getNoteByIdOrPath(this.vdb.db, pr.note_id) ?? undefined;
-      if (pn && (!normProject || normalizeProjectSlug(pn.project) === normProject || pn.project === null)) {
-        addCandidate(pn);
-      }
+      const pn = pinnedNotes.get(pr.note_id);
+      addCandidate(pn, true);
     }
 
     // 1. Project overview first
-    addCandidate(activeNotes.find((n) => n.type === "project"));
+    const overview = activeNotes.find((n) => n.type === "project");
+    if (overview) addCandidate(getNotesByIds(this.vdb.db, [overview.id]).get(overview.id));
 
     // 3. Topic-matched FTS hits prioritized ahead of generic decisions when topic is set
     const topicSnippets = new Map<string, string>();
@@ -407,9 +412,10 @@ export class VaultEngine {
     // 4. Active decisions (top 4)
     const decisions = activeNotes
       .filter((n) => n.type === "decision")
-      .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
+      .sort((a, b) => b.updated_at.localeCompare(a.updated_at))
       .slice(0, 4);
-    for (const d of decisions) addCandidate(d);
+    const decisionNotes = getNotesByIds(this.vdb.db, decisions.filter((d) => !seen.has(d.id)).map((d) => d.id));
+    for (const d of decisions) addCandidate(decisionNotes.get(d.id));
 
     // 4b. Active bi-temporal atomic facts (ultra-dense ~10 tok/fact recall)
     const activeFacts = listFacts(this.vdb.db, {
@@ -431,34 +437,33 @@ export class VaultEngine {
     }
 
     // 5. Fill remaining high-value evergreen / long-term / recent notes (demoting dormant noise)
-    const memMap = getMemoryStateMap(this.vdb.db);
     const remaining = activeNotes
       .filter((n) => !seen.has(n.id))
       .sort((a, b) => {
-        const scoreOf = (n: NoteRecord) => {
-          const m = memMap.get(n.id);
-          const tierW = m?.memoryTier === "long_term" ? 3 : m?.memoryTier === "dormant" ? -2 : 1;
+        const scoreOf = (n: typeof a) => {
+          const tierW = n.memory_tier === "long_term" ? 3 : n.memory_tier === "dormant" ? -2 : 1;
           return tierW + (n.status === "evergreen" ? 1.5 : 0);
         };
         const diff = scoreOf(b) - scoreOf(a);
         if (diff !== 0) return diff;
-        return b.updatedAt.localeCompare(a.updatedAt);
+        return b.updated_at.localeCompare(a.updated_at);
       })
       .slice(0, 6);
-    for (const n of remaining) addCandidate(n);
+    const remainingNotes = getNotesByIds(this.vdb.db, remaining.map((n) => n.id));
+    for (const n of remaining) addCandidate(remainingNotes.get(n.id));
 
     // 6. Spreading Activation: pull up to 2 learned Hebbian associations within project scope
-    if (picked.length > 0) {
+    // The brief only uses associative (synaptic) hits. No learned synapses
+    // means no possible additional result, so avoid traversing explicit links.
+    if (picked.length > 0 && this.vdb.db.prepare("SELECT 1 FROM synapses WHERE weight >= 0.18 LIMIT 1").get()) {
       const assoc = spreadActivation(
         this.vdb.db,
         picked.slice(0, 3).map((n) => n.id),
         { hops: 1, limit: 3, project: normProject, allowCrossProject: !normProject },
       );
-      for (const a of assoc) {
-        if (a.via.startsWith("synapse(") && !seen.has(a.noteId)) {
-          addCandidate(getNoteByIdOrPath(this.vdb.db, a.noteId) ?? undefined);
-        }
-      }
+      const eligible = assoc.filter((a) => a.via.startsWith("synapse(") && !seen.has(a.noteId));
+      const associatedNotes = getNotesByIds(this.vdb.db, eligible.map((a) => a.noteId));
+      for (const a of eligible) addCandidate(associatedNotes.get(a.noteId));
     }
 
     const baselineTokens = picked.reduce((acc, n) => acc + n.tokenCount, 0);
@@ -829,8 +834,9 @@ export class VaultEngine {
         minSimilarity: mode === "semantic" ? 0.16 : 0.24,
       });
 
+      const vectorNotes = getNotesByIds(this.vdb.db, vecHits.map((vh) => vh.noteId));
       vecHits.forEach((vh, idx) => {
-        const note = getNoteByIdOrPath(this.vdb.db, vh.noteId);
+        const note = vectorNotes.get(vh.noteId);
         if (!note || !matchesNoteFilters(note, filterOpts)) return;
         // Pure semantic results expose cosine similarity, independent of
         // word overlap, BM25 and graph connectivity.
@@ -871,9 +877,12 @@ export class VaultEngine {
         .prepare(
           `SELECT target_id AS nid FROM links WHERE source_id = ? AND target_id IS NOT NULL
            UNION
-           SELECT source_id AS nid FROM links WHERE target_id = ?`,
+           SELECT source_id AS nid FROM links WHERE target_id = ?
+           ORDER BY nid LIMIT ?`,
         )
-        .all(seed.note.id, seed.note.id) as Array<{ nid: string }>;
+        .all(seed.note.id, seed.note.id, MAX_EXPANSION_EDGES - edgesVisited) as Array<{ nid: string }>;
+
+      const neighborNotes = getNotesByIds(this.vdb.db, neighbors.filter((nb) => !fused.has(nb.nid)).map((nb) => nb.nid));
 
       for (const nb of neighbors) {
         if (++edgesVisited > MAX_EXPANSION_EDGES) break;
@@ -882,7 +891,7 @@ export class VaultEngine {
           // Small tie-breaker boost only; never lets a weak match overtake a much stronger direct hit
           cur.graphBoost = Math.min(0.08, cur.graphBoost + seed.directScore * 0.05);
         } else {
-          const nbNote = getNoteByIdOrPath(this.vdb.db, nb.nid);
+          const nbNote = neighborNotes.get(nb.nid);
           // Enforce ALL caller filters (status, tags, normalized project, type, archived, superseded, system notes) AFTER expansion!
           if (!nbNote || !matchesNoteFilters(nbNote, filterOpts)) continue;
           const lex = lexicalCoverage(nbNote);

@@ -328,12 +328,15 @@ export class CognitiveTracker {
   }
 }
 
-export function getMemoryStateMap(db: DatabaseSync): Map<string, MemoryStateRecord> {
+export function getMemoryStateMap(db: DatabaseSync, noteIds?: Iterable<string>): Map<string, MemoryStateRecord> {
+  const ids = noteIds ? [...new Set(noteIds)] : undefined;
+  if (ids?.length === 0) return new Map();
   const rows = db
     .prepare(
-      "SELECT note_id, access_count, stability_days, retention, memory_tier, cluster_id, last_accessed_at FROM memory_state",
+      `SELECT note_id, access_count, stability_days, retention, memory_tier, cluster_id, last_accessed_at
+       FROM memory_state${ids ? " WHERE note_id IN (SELECT value FROM json_each(?))" : ""}`,
     )
-    .all() as Array<{
+    .all(...(ids ? [JSON.stringify(ids)] : [])) as Array<{
     note_id: string;
     access_count: number;
     stability_days: number;
@@ -411,8 +414,25 @@ export function spreadActivation(
   const allowCrossProject = opts?.allowCrossProject ?? false;
   const maxEdgesVisited = Math.max(1, opts?.maxEdgesVisited ?? 250);
 
-  const activeNotes = listAllNotes(db, { includeArchived: false });
-  const noteById = new Map<string, NoteRecord>(activeNotes.map((n) => [n.id, n]));
+  // Only hydrate seeds and the endpoints touched by each hop. The former
+  // implementation read every note's full summary/tags, all memory states
+  // and every wikilink on each brief, even for an isolated one-hop seed.
+  type ActivationNote = Pick<NoteRecord, "id" | "title" | "type" | "project" | "tldr" | "status">;
+  const noteById = new Map<string, ActivationNote>();
+  const memMap = new Map<string, MemoryStateRecord>();
+  const lookedUp = new Set<string>();
+  const hydrate = (ids: Iterable<string>) => {
+    const pending = [...new Set(ids)].filter((id) => !lookedUp.has(id));
+    if (pending.length === 0) return;
+    const rows = db.prepare(
+      `SELECT id, title, type, project, tldr, status FROM notes
+       WHERE is_archived = 0 AND id IN (SELECT value FROM json_each(?))`,
+    ).all(JSON.stringify(pending)) as unknown as ActivationNote[];
+    for (const id of pending) lookedUp.add(id);
+    for (const row of rows) noteById.set(row.id, row);
+    for (const [id, state] of getMemoryStateMap(db, rows.map((row) => row.id))) memMap.set(id, state);
+  };
+  hydrate(seedIds);
 
   // Determine project boundary: explicit project takes precedence; otherwise infer single shared seed project unless allowCrossProject
   const explicitProject = normalizeProjectSlug(opts?.project);
@@ -435,7 +455,7 @@ export function spreadActivation(
 
   const isAllowedNote = (noteId: string): boolean => {
     const n = noteById.get(noteId);
-    if (!n || n.isArchived || n.status === "superseded" || n.id.startsWith("idx-")) return false;
+    if (!n || n.status === "superseded" || n.id.startsWith("idx-")) return false;
     if (scopeProject && normalizeProjectSlug(n.project) !== scopeProject) return false;
     return true;
   };
@@ -443,32 +463,14 @@ export function spreadActivation(
   const validSeedIds = seedIds.filter((s) => isAllowedNote(s));
   if (validSeedIds.length === 0) return [];
 
-  const memMap = getMemoryStateMap(db);
-  const adj = new Map<string, Array<{ to: string; weight: number; via: string }>>();
-
-  const addEdge = (a: string, b: string, weight: number, via: string) => {
-    if (a === b || !isAllowedNote(a) || !isAllowedNote(b)) return;
-    const list = adj.get(a) ?? [];
-    list.push({ to: b, weight, via });
-    adj.set(a, list);
-  };
-
-  // Explicit wikilink edges
-  const linkRows = db
-    .prepare("SELECT source_id, target_id, relation FROM links WHERE target_id IS NOT NULL")
-    .all() as Array<{ source_id: string; target_id: string; relation: string }>;
-  for (const l of linkRows) {
-    if (l.source_id.startsWith("idx-") || l.target_id.startsWith("idx-")) continue;
-    addEdge(l.source_id, l.target_id, 0.85, `link:${l.relation}`);
-    addEdge(l.target_id, l.source_id, 0.65, `backlink:${l.relation}`);
-  }
-
-  // Learned Hebbian synapses
-  for (const syn of listActiveSynapses(db, 0.18, 300)) {
-    const normW = Math.min(1.2, 0.35 + syn.weight * 0.28);
-    addEdge(syn.noteA, syn.noteB, normW, `synapse(w:${syn.weight.toFixed(2)},×${syn.coActivations})`);
-    addEdge(syn.noteB, syn.noteA, normW, `synapse(w:${syn.weight.toFixed(2)},×${syn.coActivations})`);
-  }
+  // Keep the existing globally ranked top-300 synapse policy so scores and
+  // edge ordering stay consistent; only expand the current frontier's edges.
+  const synapses = listActiveSynapses(db, 0.18, 300);
+  const incidentLinks = db.prepare(
+    `SELECT source_id, target_id, relation FROM links WHERE target_id IS NOT NULL
+     AND (source_id IN (SELECT value FROM json_each(?)) OR target_id IN (SELECT value FROM json_each(?)))
+     ORDER BY rowid ASC`,
+  );
 
   const seedSet = new Set(validSeedIds);
   const energy = new Map<string, { score: number; hop: number; via: string }>();
@@ -480,6 +482,38 @@ export function spreadActivation(
   for (let h = 1; h <= hops && edgesVisited < maxEdgesVisited; h++) {
     const next = new Map<string, number>();
     const damping = h === 1 ? 0.62 : 0.38;
+    const frontierIds = JSON.stringify([...frontier.keys()]);
+    const linkRows = incidentLinks.all(frontierIds, frontierIds) as Array<{
+      source_id: string; target_id: string; relation: string;
+    }>;
+    const matchingSynapses = synapses.filter((s) => frontier.has(s.noteA) || frontier.has(s.noteB));
+    const endpoints = new Set<string>();
+    for (const l of linkRows) {
+      endpoints.add(l.source_id);
+      endpoints.add(l.target_id);
+    }
+    for (const syn of matchingSynapses) {
+      endpoints.add(syn.noteA);
+      endpoints.add(syn.noteB);
+    }
+    hydrate(endpoints);
+    const adj = new Map<string, Array<{ to: string; weight: number; via: string }>>();
+    const addEdge = (a: string, b: string, weight: number, via: string) => {
+      if (!frontier.has(a) || a === b || !isAllowedNote(a) || !isAllowedNote(b)) return;
+      const list = adj.get(a) ?? [];
+      list.push({ to: b, weight, via });
+      adj.set(a, list);
+    };
+    for (const l of linkRows) {
+      addEdge(l.source_id, l.target_id, 0.85, `link:${l.relation}`);
+      addEdge(l.target_id, l.source_id, 0.65, `backlink:${l.relation}`);
+    }
+    for (const syn of matchingSynapses) {
+      const normW = Math.min(1.2, 0.35 + syn.weight * 0.28);
+      const via = `synapse(w:${syn.weight.toFixed(2)},×${syn.coActivations})`;
+      addEdge(syn.noteA, syn.noteB, normW, via);
+      addEdge(syn.noteB, syn.noteA, normW, via);
+    }
 
     for (const [nodeId, curEnergy] of frontier.entries()) {
       if (edgesVisited >= maxEdgesVisited) break;

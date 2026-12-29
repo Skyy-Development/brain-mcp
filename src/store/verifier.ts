@@ -785,6 +785,16 @@ function subjectWords(text: string, project: string | null, exclude = SUBJECT_GE
   return words;
 }
 
+const LIFECYCLE_SUBJECT_STOPWORDS = new Set([...LIFECYCLE_STOPWORDS, ...SUBJECT_GENERIC]);
+// Approval describes the procedure for a delivery, not the delivered feature.
+// Exclude only the procedural phrase, rather than globally banning "approval"
+// (e.g. "Approval Workflow published" is a legitimate named subject).
+const PROCEDURAL_APPROVAL_RE = /\b(?:await(?:s|ed|ing)?|pending|after|following|before|until|upon|with(?:out)?|requires?|needed|subject\s+to|received|given|once)\s+(?:the\s+)?(?:(?:(?:user|owner|admin|maintainer|reviewer)(?:['’]s)?|your|my|their|our)\s+)?(?:(?:explicit|manual|human|final|prior|written)\s+)*(?:approvals?|authori[sz]ation|consent)\b/gi;
+
+function lifecycleSubjectWords(text: string, project: string | null): Set<string> {
+  return subjectWords(text.replace(PROCEDURAL_APPROVAL_RE, " "), project, LIFECYCLE_SUBJECT_STOPWORDS);
+}
+
 function matchingSubject(a: Set<string>, b: Set<string>, minimum = 1): boolean {
   const overlap = sharedWords(a, b).length;
   return overlap >= minimum && overlap / Math.max(1, Math.min(a.size, b.size)) >= 0.5;
@@ -886,7 +896,7 @@ function computeSummaryFactConflicts(
     .filter((f) => f.validUntil === null && !isHistoricalClause(f.fact))
     .map((f) => {
       const project = normalizeProjectSlug(f.project);
-      const lifecycleKeywords = subjectWords(`${f.entity} ${f.fact}`, project, new Set([...LIFECYCLE_STOPWORDS, ...SUBJECT_GENERIC]));
+      const lifecycleKeywords = lifecycleSubjectWords(`${f.entity} ${f.fact}`, project);
       return {
         fact: f,
         normProject: project,
@@ -912,7 +922,7 @@ function computeSummaryFactConflicts(
     const noteProj = normalizeProjectSlug(note.project);
     const passages = getNoteClaimPassages(db, note);
     if (!passages.length) continue;
-    const titleLifeKeywords = subjectWords(note.title, noteProj, new Set([...LIFECYCLE_STOPWORDS, ...SUBJECT_GENERIC]));
+    const titleLifeKeywords = lifecycleSubjectWords(note.title, noteProj);
     const titleSubjectKeywords = subjectWords(note.title, noteProj);
     const emitted = new Set<string>();
 
@@ -922,7 +932,7 @@ function computeSummaryFactConflicts(
       const clauseNums = extractNumericConfigs(clause);
       const clauseBooleans = booleanAssertions(clause, noteProj);
       if (!clauseClaims.size && !clauseNums.size && !clauseBooleans.length) continue;
-      const clauseLifeWords = subjectWords(clause, noteProj, new Set([...LIFECYCLE_STOPWORDS, ...SUBJECT_GENERIC]));
+      const clauseLifeWords = lifecycleSubjectWords(clause, noteProj);
 
       for (const fItem of activeFacts) {
         if (fItem.normProject !== noteProj) continue;
@@ -1501,7 +1511,7 @@ function computeContradictionFindings(
       nums: extractNumericConfigs(f.fact),
       lifecycle: getFactLifecycleClaims(f),
       booleans: booleanAssertions(f.fact, project),
-      lifecycleKeywords: subjectWords(f.fact, project, new Set([...LIFECYCLE_STOPWORDS, ...SUBJECT_GENERIC])),
+      lifecycleKeywords: lifecycleSubjectWords(f.fact, project),
     }));
 
     for (let i = 0; i < parsed.length; i++) {
@@ -1611,7 +1621,7 @@ function computeContradictionFindings(
         .map((passage) => ({
           passage,
           claims: extractLifecycleClaims(passage.text),
-          words: subjectWords(passage.text, project, new Set([...LIFECYCLE_STOPWORDS, ...SUBJECT_GENERIC])),
+          words: lifecycleSubjectWords(passage.text, project),
         }))
         .filter((p) => p.claims.size > 0).slice(0, 32);
       if (!passages.length && !lifecycle.length) return [];

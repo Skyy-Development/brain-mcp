@@ -21,14 +21,19 @@ import {
   formatWriteReceipt,
 } from "./formatter.js";
 import { registerCodeToolPack } from "./tools/pack-code.js";
+import { registerCodeAssistToolPack } from "./tools/pack-code-assist.js";
+import { registerBatchToolPack } from "./tools/pack-batch.js";
+import { registerContextToolPack } from "./tools/pack-context.js";
 import { registerCognitionToolPack } from "./tools/pack-cognition.js";
 import { registerCollabToolPack } from "./tools/pack-collab.js";
 import { registerCrawlToolPack } from "./tools/pack-crawl.js";
+import { registerDiscoveryToolPack } from "./tools/pack-discovery.js";
 import { registerGraphToolPack } from "./tools/pack-graph.js";
 import { registerIntelToolPack } from "./tools/pack-intel.js";
 import { registerMemoryToolPack } from "./tools/pack-memory.js";
 import { registerVerifyToolPack } from "./tools/pack-verify.js";
 import { registerWorkbenchToolPack } from "./tools/pack-workbench.js";
+import { registerWorkflowToolPack } from "./tools/pack-workflow.js";
 import type { ToolPackContext, ToolTextResult } from "./tools/shared.js";
 
 export interface VaultActivityEvent {
@@ -87,6 +92,15 @@ function toToolError(err: unknown) {
 function isJsonFormat(format?: "text" | "json"): boolean {
   const effective = format ?? (process.env.VAULT_DEFAULT_FORMAT?.trim().toLowerCase() === "json" ? "json" : "text");
   return effective === "json";
+}
+
+/** MCP requires content alongside structuredContent. Opt in only for clients
+ * known to consume structuredContent, to avoid duplicating the full JSON on
+ * the wire. The default retains the compatible JSON text fallback. */
+function jsonResponseText(jsonText: string): string {
+  return process.env.VAULT_JSON_WIRE_MODE?.trim().toLowerCase() === "compact"
+    ? "Structured result available."
+    : jsonText;
 }
 
 const REFRESH_PING_COOLDOWN_MS = 30_000;
@@ -176,7 +190,7 @@ export function buildVaultConnectInstructions(engine: VaultEngine): string {
   syncIndexedRepoHeads(engine);
   const pending = collectRefreshRequests(engine.vdb.db, { limit: 4 });
   const base =
-    "AI Brain Refresh Protocol: On connect or when workspace/code/git state changes, proactively refresh outdated vault memory with vault_patch, vault_code(action=\"index_repo\"), or vault_verify(action=\"audit\").";
+    "AI Brain Refresh Protocol: Start with vault_brief; use vault_tools for discovery and vault_tool_help for exact arguments. Refresh stale knowledge when workspace/code state changes via vault_patch, vault_code(index_repo), or vault_verify(audit).";
   if (pending.length === 0) {
     return `${base}\nACTIVE CHECK: Start with vault_brief() and update any notes/facts that lag behind your current workspace.`;
   }
@@ -189,8 +203,12 @@ export function buildVaultConnectInstructions(engine: VaultEngine): string {
  */
 export function createVaultMcpServer(
   engine: VaultEngine,
-  opts?: { onActivity?: (ev: VaultActivityEvent) => void; authIdentity?: string | null },
+  opts?: { onActivity?: (ev: VaultActivityEvent) => void; authIdentity?: string | null; includeConnectInstructions?: boolean; requestToolName?: string; skipExtensionPacks?: boolean },
 ): McpServer {
+  // Stateless HTTP creates a server per request. Only an initialize request
+  // can consume connect instructions; keep the throttled head check on every
+  // request but avoid rescanning the entire refresh queue on ordinary calls.
+  if (opts?.includeConnectInstructions === false) syncIndexedRepoHeads(engine);
   const emit = (ev: Omit<VaultActivityEvent, "ts">) => {
     opts?.onActivity?.({
       ts: new Date().toISOString(),
@@ -297,7 +315,7 @@ export function createVaultMcpServer(
         });
         return {
           ...cleanRes,
-          content: [{ type: "text", text: jsonText }],
+          content: [{ type: "text", text: jsonResponseText(jsonText) }],
           structuredContent: structuredPayload,
         };
       }
@@ -349,9 +367,9 @@ export function createVaultMcpServer(
       const errRes: ToolTextResult = jsonOnly
         ? {
             isError: true,
-            content: [{ type: "text", text: budget !== undefined
+            content: [{ type: "text", text: jsonResponseText(budget !== undefined
               ? fitJsonToBudget(errStructured, budget)
-              : JSON.stringify(errStructured) }],
+              : JSON.stringify(errStructured)) }],
             structuredContent: errStructured,
           }
         : {
@@ -382,7 +400,7 @@ export function createVaultMcpServer(
         resources: {},
         prompts: {},
       },
-      instructions: buildVaultConnectInstructions(engine),
+      instructions: opts?.includeConnectInstructions === false ? undefined : buildVaultConnectInstructions(engine),
     },
   );
 
@@ -803,18 +821,34 @@ export function createVaultMcpServer(
     },
   );
 
-  // ── 8–25. Extended Power, Cognitive, Code, Verification, Swarm, Crawl & Workbench
+  // ── Extensions. A stateless HTTP request for one known tool needs only
+  // that tool's pack. Discovery, multi-message batches and unknown names
+  // retain the full catalog, and Stdio retains the full persistent server.
   const authIdentity = opts?.authIdentity === undefined ? "local:stdio" : opts.authIdentity;
   const packCtx: ToolPackContext = { server, engine, readOnly, mutating, authIdentity, runLogged };
-  registerMemoryToolPack(packCtx);
-  registerIntelToolPack(packCtx);
-  registerGraphToolPack(packCtx);
-  registerCognitionToolPack(packCtx);
-  registerCodeToolPack(packCtx);
-  registerVerifyToolPack(packCtx);
-  registerCollabToolPack(packCtx);
-  registerCrawlToolPack(packCtx);
-  registerWorkbenchToolPack(packCtx);
+  const packs: Array<{ names: readonly string[]; register: (ctx: ToolPackContext) => void }> = [
+    { names: ["vault_scratchpad", "vault_task", "vault_fact", "vault_checkpoint"], register: registerMemoryToolPack },
+    { names: ["vault_pin", "vault_stash", "vault_timeline", "vault_diff"], register: registerIntelToolPack },
+    { names: ["vault_path", "vault_related", "vault_projects", "vault_merge"], register: registerGraphToolPack },
+    { names: ["vault_evolve"], register: registerCognitionToolPack },
+    { names: ["vault_code"], register: registerCodeToolPack },
+    { names: ["vault_trace", "vault_impact", "vault_repo_summary"], register: registerCodeAssistToolPack },
+    { names: ["vault_verify"], register: registerVerifyToolPack },
+    { names: ["vault_collab"], register: registerCollabToolPack },
+    { names: ["vault_crawl"], register: registerCrawlToolPack },
+    { names: ["vault_workbench"], register: registerWorkbenchToolPack },
+    { names: ["vault_tools", "vault_tool_help"], register: registerDiscoveryToolPack },
+    { names: ["vault_batch", "vault_delta"], register: registerBatchToolPack },
+    { names: ["vault_context", "vault_resolve"], register: registerContextToolPack },
+    { names: ["vault_preflight", "vault_handoff_brief"], register: registerWorkflowToolPack },
+  ];
+  const coreNames = ["vault_brief", "vault_search", "vault_read", "vault_write", "vault_patch", "vault_graph", "vault_maintain"];
+  const requested = opts?.requestToolName;
+  if (!opts?.skipExtensionPacks && !(requested && coreNames.includes(requested))) {
+    const selected = requested && !["vault_tools", "vault_tool_help"].includes(requested)
+      ? packs.find(pack => pack.names.includes(requested)) : undefined;
+    for (const pack of selected ? [selected] : packs) pack.register(packCtx);
+  }
 
   // ── MCP RESOURCES (vault://) ───────────────────────────────────────────────
   server.registerResource(

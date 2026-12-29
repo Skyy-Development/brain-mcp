@@ -148,6 +148,25 @@ describe("Contradiction evidence and conservative review through vault_verify", 
     } finally { await mcp.close(); engine.close(); }
   });
 
+  it("does not treat shared approval wording as a delivery subject across unrelated sections", async () => {
+    const { engine } = makeTempVault();
+    const mcp = await connectMcp(engine);
+    try {
+      const note = (id: string, title: string, body: string) => mcp.client.callTool({
+        name: "vault_write",
+        arguments: { id, title, type: "note", project: "verseflow", tldr: "Status report.", body, force: true },
+      });
+      await note("project-overview", "VerseFlow project overview", "## Knowledge map\n- [[not-verseflow-auto-style-pick-standa]] (verified local candidate; not pushed, awaiting explicit approval).");
+      await note("ai-timing-emote", "VerseFlow AI timing", "## Audio & Sync control emote\nDec29 21:43 CET pushed 6fced556236a0b704106c8a754a54374c374b186 to main after user's explicit approval.");
+      // Approval can itself name a feature; don't ban the word globally.
+      await note("approval-workflow-old", "Approval workflow implementation", "## Current\nApproval Workflow not pushed, awaiting explicit approval.");
+      await note("approval-workflow-new", "Approval workflow delivery", "## Current\nApproval Workflow pushed to main after user's explicit approval.");
+      const res = detectContradictions(engine.vdb, { project: "verseflow", record: false });
+      expect(res.findings.map(f => f.targetId).sort()).toEqual(["approval-workflow-new", "approval-workflow-old"]);
+      expect(res.findings.every(f => f.issueKind === "lifecycle_conflict")).toBe(true);
+    } finally { await mcp.close(); engine.close(); }
+  });
+
   it("retains explicit same-snapshot numeric downgrade but revalidates both records even after a stored finding", async () => {
     const { engine } = makeTempVault();
     const mcp = await connectMcp(engine);

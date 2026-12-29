@@ -190,6 +190,8 @@ docker run -d \
 | `VAULT_BIND_ADDR` | `127.0.0.1` | No | Host interface for Docker port mapping (`0.0.0.0` for LAN) |
 | `VAULT_API_KEY` | *(empty)* | Yes* | Static Bearer token for Antigravity, Claude, Cursor, Web Studio |
 | `VAULT_TRUSTED_PROXY_IPS` | *(empty)* | No | Comma-separated exact socket-peer IPs of trusted proxies that sanitize `X-Forwarded-For`; leave empty for direct connections |
+| `VAULT_JSON_WIRE_MODE` | *(empty)* | No | Set `compact` only for MCP clients that consume `structuredContent`; removes duplicate JSON text fallback for JSON-mode calls |
+| `VAULT_TOOL_PROFILE` | *(empty)* | No | `focused` for direct-name-call-capable clients (core + router/help), `full` for clients without pagination support; default paginated tool categories |
 | `VAULT_PUBLIC_URL` | *(empty)* | OAuth | Public HTTPS origin (`https://vault.yourdomain.com`) |
 | `VAULT_ADMIN_PASSWORD` | *(empty)* | OAuth | Password entered once during ChatGPT OAuth 2.1 connect |
 | `VAULT_OAUTH_SECRET` | *(empty)* | OAuth | 64-char hex HMAC key signing JWT access & 30-day refresh tokens |

@@ -213,7 +213,17 @@ export async function startHttpMcpServer(
               : "batch";
 
           const authIdentity = auth.resolveRequestIdentity(req, isLoopback);
-          const mcpServer = createVaultMcpServer(engine, { onActivity: emitActivity, authIdentity });
+          const includeConnectInstructions = rpcMethod === "initialize" ||
+            (Array.isArray(parsedBody) && parsedBody.some(
+              (message: unknown) => message !== null && typeof message === "object" &&
+                "method" in message && message.method === "initialize",
+            ));
+          const params = !Array.isArray(parsedBody) && parsedBody !== null && typeof parsedBody === "object" && "params" in parsedBody
+            ? parsedBody.params : undefined;
+          const requestToolName = rpcMethod === "tools/call" && params !== null && typeof params === "object" &&
+            "name" in params && typeof params.name === "string" ? params.name : undefined;
+          const mcpServer = createVaultMcpServer(engine, { onActivity: emitActivity, authIdentity, includeConnectInstructions,
+            requestToolName, skipExtensionPacks: rpcMethod === "ping" });
           const transport = new StreamableHTTPServerTransport({
             sessionIdGenerator: undefined,
             enableJsonResponse: true,
