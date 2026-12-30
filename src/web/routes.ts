@@ -1,6 +1,6 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { z } from "zod";
-import { NOTE_TYPES } from "../core/types.js";
+import { NOTE_STATUSES, NOTE_TYPES } from "../core/types.js";
 import { PayloadTooLargeError, readRawBody } from "../mcp/http-body.js";
 import type { McpAuthController } from "../mcp/auth.js";
 import type { VaultActivityEvent } from "../mcp/server.js";
@@ -16,6 +16,7 @@ import {
   collectRefreshRequests,
   getVerificationSummary,
   requestRefresh,
+  verifyNote,
 } from "../store/verifier.js";
 import { getWorkbenchSummary } from "../store/workbench.js";
 import { STUDIO_HTML } from "./studio.js";
@@ -152,6 +153,30 @@ const noteInput = z.object({
   force: z.boolean().optional(),
 });
 
+const notePatchInput = z.object({
+  title: z.string().trim().min(1),
+  body: z.string().trim().min(1),
+  type: z.enum(NOTE_TYPES).optional(),
+  status: z.enum(NOTE_STATUSES).optional(),
+  project: z.string().trim().optional(),
+  tags: z.array(z.string()).optional(),
+  tldr: z.string().trim().optional(),
+  expectedRev: z.number().int().min(1).optional(),
+});
+
+const verifyNoteInput = z.object({
+  id: z.string().trim().min(1),
+  autoDowngrade: z.boolean().optional(),
+});
+
+const ISSUE_SEVERITY_RANK: Record<string, number> = {
+  stale: 1,
+  refresh_requested: 2,
+  disputed: 3,
+  drifted: 4,
+  contradicted: 5,
+};
+
 /**
  * Handles the built-in 3D Brain Studio Web UI (/) and its JSON/SSE API (/api/*).
  * Returns true if the request was handled.
@@ -231,6 +256,56 @@ export async function handleWebStudioRoute(
     const media = listMediaAssets(engine.vdb.db, { limit: 15 });
     const refreshRequests = collectRefreshRequests(engine.vdb.db, { limit: 12 });
 
+    const taskRows = engine.vdb.db
+      .prepare(
+        `SELECT id, project, title, status, priority, notes, linked_note, updated_at
+         FROM tasks
+         ORDER BY CASE status WHEN 'done' THEN 2 WHEN 'blocked' THEN 0 ELSE 1 END,
+                  priority ASC,
+                  updated_at DESC
+         LIMIT 30`,
+      )
+      .all() as Array<{
+      id: string;
+      project: string | null;
+      title: string;
+      status: string;
+      priority: number;
+      notes: string;
+      linked_note: string | null;
+      updated_at: string;
+    }>;
+    const tasks = taskRows.map((t) => ({
+      id: t.id,
+      project: t.project,
+      title: t.title,
+      status: t.status,
+      priority: t.priority,
+      notes: t.notes,
+      linkedNote: t.linked_note,
+      updatedAt: t.updated_at,
+    }));
+
+    const issuesByNote: Record<string, string> = {};
+    const recordNoteIssue = (noteId: string, status: string) => {
+      const rank = ISSUE_SEVERITY_RANK[status] ?? 0;
+      if (!rank) return;
+      const prev = issuesByNote[noteId];
+      if (!prev || rank > (ISSUE_SEVERITY_RANK[prev] ?? 0)) {
+        issuesByNote[noteId] = status;
+      }
+    };
+    for (const issue of verification.recentIssues) {
+      if (issue.targetType === "note") {
+        recordNoteIssue(issue.targetId, issue.status);
+      }
+    }
+    for (const reqItem of refreshRequests) {
+      if (reqItem.targetType === "note") {
+        recordNoteIssue(reqItem.targetId, "refresh_requested");
+      }
+    }
+
     sendJson(res, 200, {
       vaultRoot: engine.config.vaultRoot,
       authMode: auth.oauthEnabled ? "oauth2.1+bearer" : auth.cfg.apiKey ? "bearer" : "loopback-open",
@@ -243,6 +318,8 @@ export async function handleWebStudioRoute(
       workbench,
       media,
       refreshRequests,
+      tasks,
+      issuesByNote,
       nodes: notes.map((n) => {
         const mem = memMap.get(n.id);
         return {
@@ -360,6 +437,37 @@ export async function handleWebStudioRoute(
     return true;
   }
 
+  if (url.pathname === "/api/verify-note" && req.method === "POST") {
+    try {
+      const body = verifyNoteInput.parse(await readJson(req));
+      const existing = getNoteByIdOrPath(engine.vdb.db, body.id);
+      if (!existing) {
+        sendJson(res, 404, { error: `Note not found: ${body.id}` });
+        return true;
+      }
+      const t0 = performance.now();
+      const resVer = verifyNote(engine.vdb, body.id, {
+        vaultRoot: engine.config.vaultRoot,
+        record: true,
+        autoDowngrade: Boolean(body.autoDowngrade),
+      });
+      onActivity({
+        ts: new Date().toISOString(),
+        kind: "tool",
+        action: "vault_verify",
+        detail: `note=${resVer.noteId} status=${resVer.status}`,
+        latencyMs: performance.now() - t0,
+        ok: true,
+        result: `${resVer.status} findings:${resVer.findings.length}`,
+        touchedIds: [resVer.noteId],
+      });
+      sendJson(res, 200, resVer);
+    } catch (err) {
+      sendInputError(res, err);
+    }
+    return true;
+  }
+
   if (url.pathname === "/api/crawl" && req.method === "POST") {
     try {
       const body = await readJson(req);
@@ -433,6 +541,49 @@ export async function handleWebStudioRoute(
       res.end(bytes);
     } catch (err) {
       sendJson(res, 404, { error: err instanceof Error ? err.message : String(err) });
+    }
+    return true;
+  }
+
+  if (url.pathname.startsWith("/api/note/") && req.method === "PATCH") {
+    try {
+      const id = decodeURIComponent(url.pathname.slice("/api/note/".length));
+      const body = notePatchInput.parse(await readJson(req));
+      const existing = getNoteByIdOrPath(engine.vdb.db, id);
+      if (!existing) {
+        sendJson(res, 404, { error: `Note not found: ${id}` });
+        return true;
+      }
+      if (body.expectedRev !== undefined && existing.rev !== body.expectedRev) {
+        sendJson(res, 409, { error: "Revision conflict", currentRev: existing.rev });
+        return true;
+      }
+      const t0 = performance.now();
+      const written = engine.write({
+        id: existing.id,
+        title: body.title,
+        type: body.type ?? existing.type,
+        status: body.status ?? existing.status,
+        project: body.project !== undefined ? (body.project || null) : existing.project,
+        tags: body.tags ?? existing.tags,
+        tldr: body.tldr || undefined,
+        body: body.body,
+        author: "human:web-ui",
+        force: true,
+      });
+      onActivity({
+        ts: new Date().toISOString(),
+        kind: "tool",
+        action: "web_patch",
+        detail: `id=${written.id} title="${body.title}"`,
+        latencyMs: performance.now() - t0,
+        ok: true,
+        result: `UPDATED [${written.id}] rev:${written.rev} ~${written.tokenCount}t`,
+        touchedIds: [written.id],
+      });
+      sendJson(res, 200, written);
+    } catch (err) {
+      sendInputError(res, err);
     }
     return true;
   }
