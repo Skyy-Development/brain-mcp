@@ -2,7 +2,7 @@ import { z } from "zod";
 import { estimateTokens } from "../../core/tokens.js";
 import {
   IndexedDependencyGraph,
-  looksLikeTestFile,
+  prioritizeImpactNodes,
   resolveIndexedCodeScope,
   summarizeIndexedRepository,
   walkIndexedDependencies,
@@ -10,6 +10,8 @@ import {
   type DependencyNode,
   type DependencyWalk,
   type IndexedCodeScope,
+  type ImpactCategory,
+  type ImpactNode,
 } from "../../store/code-assist.js";
 import type { ToolPackContext, ToolTextResult } from "./shared.js";
 
@@ -104,6 +106,119 @@ function compactResponse(tool: string, data: Record<string, unknown>, budget: nu
   return { content: [{ type: "text", text: "" }], structuredContent: payload() };
 }
 
+/**
+ * Impact has two equally important, cross-cutting result categories. Do not
+ * apply the generic compactor's category-by-category shedding: a long test
+ * list would otherwise erase every directly impacted production file.
+ */
+function impactResponse(
+  base: { scope: ReturnType<typeof compactScope>; changedFiles: string[]; missingIndexedFiles: string[]; testEvidence: string },
+  walk: DependencyWalk | undefined,
+  bounded: ReturnType<typeof limits>,
+  budget: number,
+): ToolTextResult {
+  const priority: ImpactNode[] = walk ? prioritizeImpactNodes(walk.nodes) : [];
+  const counts = {
+    impacted: priority.filter(entry => entry.category === "impacted").length,
+    candidateTests: priority.filter(entry => entry.category === "candidateTests").length,
+    changedFiles: base.changedFiles.length,
+    missingIndexedFiles: base.missingIndexedFiles.length,
+  };
+  const status = !walk ? "not_found" : walk.traversalTruncated || counts.missingIndexedFiles ? "partial" : "ok";
+  const evidence = "Static import reachability and test-path heuristic; not executed coverage.";
+  const totals = {
+    impactedFileCount: walk?.nodes.filter(n => n.depth > 0).length ?? 0,
+    candidateTestCount: counts.candidateTests,
+  };
+  const scope = base.scope;
+  const fullMeta = {
+    scope, testEvidence: base.testEvidence,
+    ...(walk ? traversalData(walk, bounded) : { reason: "No changed path in the indexed subset." }),
+    ...totals,
+  };
+  // Compact metadata only when the full metadata envelope cannot fit. Keep
+  // the exact repository and revision, graph-vs-output truncation distinction,
+  // and per-category counts, even if no individual result fits.
+  const leanMeta = {
+    scope: { repoRoot: scope.repoRoot, commitSha: scope.commitSha, coverage: scope.coverage, identity: scope.identity, indexedFiles: scope.indexedFiles,
+      ...(scope.commitSha === null ? { indexedHeadSha: scope.indexedHeadSha, mismatchedFiles: scope.mismatchedFiles } : {}) },
+    testEvidence: evidence,
+    ...(walk ? { traversalTruncated: walk.traversalTruncated, stopReasons: walk.stopReasons, visitedFiles: walk.nodes.length, edgesExamined: walk.edgesExamined } : {}),
+    ...totals,
+    metadataOmitted: true,
+  };
+  type Meta = Record<string, unknown>;
+  function payload(meta: Meta, retained: number, changed: string[], missing: string[], outputTruncated: boolean) {
+    const lists: Record<ImpactCategory, (ReturnType<typeof compactNode> & { changedOrigin: string })[]> = { impacted: [], candidateTests: [] };
+    for (let i = 0; i < retained; i++) {
+      const { category, node } = priority[i]!;
+      lists[category].push({ ...compactNode(node), changedOrigin: node.origin });
+    }
+    return {
+      status: outputTruncated && status === "ok" ? "partial" : status,
+      provenance: { tool: "vault_impact" },
+      truncated: Boolean(walk?.traversalTruncated) || outputTruncated,
+      ...(outputTruncated ? { stopReason: "token_budget_exhausted" } : walk?.traversalTruncated ? { stopReason: "limit_reached" } : {}),
+      data: {
+        ...meta, changedFiles: changed, missingIndexedFiles: missing, ...lists,
+        delivered: {
+          impacted: { returned: lists.impacted.length, total: counts.impacted },
+          candidateTests: { returned: lists.candidateTests.length, total: counts.candidateTests },
+          missingIndexedFiles: { returned: missing.length, total: counts.missingIndexedFiles },
+          changedFiles: { returned: changed.length, total: counts.changedFiles },
+        },
+        ...(outputTruncated ? { outputTruncated: true } : {}),
+      },
+    };
+  }
+  const fits = (value: object) => estimateTokens(JSON.stringify({ ...value, tokensServed: budget, budget: { requestedTokens: budget, servedTokens: budget, remainingTokens: budget } })) <= budget;
+  const wrap = (value: Record<string, unknown>): ToolTextResult => ({ content: [{ type: "text", text: "" }], structuredContent: value });
+  const complete = payload(fullMeta, priority.length, base.changedFiles, base.missingIndexedFiles, false);
+  if (fits(complete)) return wrap(complete);
+
+  // The number of result rows is bounded by the walk, so a binary search
+  // finds the maximum fitting combined prefix in O(log max_nodes) encodes.
+  // Keep the user's explicitly requested paths ahead of graph result rows.
+  let best: { value: ReturnType<typeof payload>; retained: number } | undefined;
+  for (const meta of [fullMeta, leanMeta]) {
+    const make = (n: number) => payload(meta, n, base.changedFiles, base.missingIndexedFiles, true);
+    if (!fits(make(0))) continue;
+    let lo = 0, hi = priority.length;
+    while (lo < hi) {
+      const mid = Math.ceil((lo + hi) / 2);
+      if (fits(make(mid))) lo = mid; else hi = mid - 1;
+    }
+    // More exact result paths beat optional metadata; equal-length prefixes
+    // retain the full metadata. This also avoids losing rows as budgets grow.
+    if (!best || lo > best.retained) best = { value: make(lo), retained: lo };
+  }
+  if (best) return wrap(best.value);
+
+  // At the minimum budget, metadata and seed paths can themselves exceed the
+  // envelope (up to 16 explicitly requested paths). Keep counts and disclose
+  // every omitted category; never emit shortened/fabricated path names.
+  const { stopReasons: _reasons, visitedFiles: _visited, edgesExamined: _edges, ...minimalMeta } = leanMeta;
+  for (const meta of [leanMeta, minimalMeta]) {
+    let changed = base.changedFiles.slice(), missing = base.missingIndexedFiles.slice();
+    while (true) {
+      const value = payload(meta, 0, changed, missing, true);
+      if (fits(value)) return wrap(value);
+      if (changed.length === 0 && missing.length === 0) break;
+      if (changed.length >= missing.length) changed.pop(); else missing.pop();
+    }
+  }
+  const insufficient = {
+    status: !walk ? "not_found" : "partial", provenance: { tool: "vault_impact" },
+    truncated: true, stopReason: "token_budget_exhausted",
+    data: { scope: leanMeta.scope, ...totals, omitted: counts, traversalTruncated: walk?.traversalTruncated ?? false,
+      testEvidence: evidence, outputTruncated: true, hint: "Increase max_tokens; no result paths fit." },
+  };
+  if (fits(insufficient)) return wrap(insufficient);
+  // A pathological repository name can consume even the scope-only budget.
+  return wrap({ ...insufficient, data: { ...totals, omitted: counts, testEvidence: evidence, outputTruncated: true,
+    hint: "Increase max_tokens; repository scope and result paths omitted." } });
+}
+
 /** Additional opt-in tools using only the indexed dependency graph. */
 export function registerCodeAssistToolPack(ctx: ToolPackContext): void {
   const { server, engine, readOnly, runLogged } = ctx;
@@ -152,18 +267,12 @@ export function registerCodeAssistToolPack(ctx: ToolPackContext): void {
       const seeds = [...new Set(paths.filter(r => r.indexed).map(r => r.file))].sort();
       const missing = [...new Set(paths.filter(r => !r.indexed).map(r => r.file))].sort();
       const base = { scope: compactScope(scope), changedFiles: seeds, missingIndexedFiles: missing, testEvidence: "Path naming heuristic and indexed import reachability; not executed coverage." };
-      if (seeds.length === 0) return compactResponse("vault_impact", { ...base, reason: "No changed path in the indexed subset." }, budget, "not_found", [{ key: "missingIndexedFiles", total: missing.length }]);
       const bounded = limits(args, 96);
+      if (seeds.length === 0) return impactResponse(base, undefined, bounded, budget);
       // Every explicitly changed path must fit before proceeding. No silent skipping.
       if (bounded.maxNodes < seeds.length) throw Object.assign(new Error("max_nodes must accommodate all indexed changed files."), { code: "NODE_LIMIT_BELOW_SEEDS" });
       const walk = walkIndexedDependencies(graph, seeds, "importers", bounded);
-      const tests = walk.nodes.filter(n => looksLikeTestFile(n.file)).map(n => ({ ...compactNode(n), changedOrigin: n.origin }));
-      const impacted = walk.nodes.filter(n => n.depth > 0 && !looksLikeTestFile(n.file)).map(n => ({ ...compactNode(n), changedOrigin: n.origin }));
-      const status = walk.traversalTruncated || missing.length ? "partial" : "ok";
-      const data = { ...base, ...traversalData(walk, bounded), impacted, candidateTests: tests,
-        impactedFileCount: walk.nodes.filter(n => n.depth > 0).length, candidateTestCount: tests.length };
-      return compactResponse("vault_impact", data, budget, status,
-        [{ key: "impacted", total: impacted.length }, { key: "candidateTests", total: tests.length }, { key: "missingIndexedFiles", total: missing.length }, { key: "changedFiles", total: seeds.length }], walk.traversalTruncated);
+      return impactResponse(base, walk, bounded, budget);
     }), { jsonOnly: true, budget });
   });
 

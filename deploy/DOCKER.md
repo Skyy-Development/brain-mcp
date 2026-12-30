@@ -192,6 +192,7 @@ docker run -d \
 | `VAULT_TRUSTED_PROXY_IPS` | *(empty)* | No | Comma-separated exact socket-peer IPs of trusted proxies that sanitize `X-Forwarded-For`; leave empty for direct connections |
 | `VAULT_JSON_WIRE_MODE` | *(empty)* | No | Set `compact` only for MCP clients that consume `structuredContent`; removes duplicate JSON text fallback for JSON-mode calls |
 | `VAULT_TOOL_PROFILE` | *(empty)* | No | `focused` for direct-name-call-capable clients (core + router/help), `full` for clients without pagination support; default paginated tool categories |
+| `VAULT_CONNECT_GUIDANCE` | *(empty)* | No | Set `off` only when client has separate Agent Kit instructions; default concise initialize guidance prevents repeating detailed refresh evidence per tool |
 | `VAULT_PUBLIC_URL` | *(empty)* | OAuth | Public HTTPS origin (`https://vault.yourdomain.com`) |
 | `VAULT_ADMIN_PASSWORD` | *(empty)* | OAuth | Password entered once during ChatGPT OAuth 2.1 connect |
 | `VAULT_OAUTH_SECRET` | *(empty)* | OAuth | 64-char hex HMAC key signing JWT access & 30-day refresh tokens |
@@ -343,13 +344,186 @@ live service instances from the same recovered agent state without reviewing
 ownership. Ensure the container user has read/write access to the restored
 private files. Keep the original backup unchanged.
 
-### Zero-Friction Upgrade
+### Optional host-side automatic updater (stock Compose deployment)
+
+Brain does **not** update itself from a running container. The opt-in
+`deploy/auto-update.py` host program needs Python 3.10+, Git, a local Linux
+Docker daemon and Docker Compose v2 with `up --wait` and `--pull never`
+support. It tracks **public** `Skyy-Development/brain-mcp` main without a PAT,
+never mounts the Docker socket into Brain, and never executes a downloaded
+installer. The upstream repository must already be public. The operator
+chooses to trust future fast-forward commits on that branch; this is HTTPS +
+Git object/ancestry verification, not a signed-release or supply-chain
+attestation system.
+
+This updater is deliberately limited to the stock Compose service
+`ai-brain-vault` and its single project-managed local named `vault_data` volume.
+Custom Compose file lists, bind-mounted Obsidian vaults, network-mounted or
+otherwise custom volumes, and non-Linux/remote Docker daemons are not
+supported. Use the manual backup/recovery workflow for those deployments.
+Stop any outside editors, agents or processes that directly write the volume;
+the updater can check Docker containers, not external host processes.
+
+#### First-time enrollment and dry run
+
+Use an updater copy that you have inspected and trust, from the checkout
+whose deployment is currently running. If the running image was built from
+the clean checkout, `git rev-parse HEAD` gives its commit. Otherwise determine
+the **actual deployed** commit first. A supplied `--trusted-commit` is the
+operator's assertion of the baseline if the old image has no revision label.
+If an image revision label exists, the updater requires an exact match.
+Only full 40-character commit IDs are accepted; never substitute a mutable
+branch or guess a revision.
+
+Example directories (adapt to your real installation):
+
 ```bash
-git pull
-docker compose build --no-cache ai-brain-vault
-docker compose up -d
+cd /opt/brain-mcp
+# Confirm this commit is what actually built the currently running image.
+deployed_sha=$(git rev-parse HEAD)
+
+sudo install -d -m 0700 /var/lib/brain-mcp-updater
+
+# Default: dry run. Reads deployment metadata and fetches upstream objects;
+# does not build, stop, recreate or modify the service/volume.
+sudo python3 deploy/auto-update.py \
+  --project-dir /opt/brain-mcp \
+  --state-dir /var/lib/brain-mcp-updater \
+  --trusted-commit "$deployed_sha"
+
+# Explicitly opt in to enrollment/update after reviewing the dry-run result.
+sudo python3 deploy/auto-update.py \
+  --project-dir /opt/brain-mcp \
+  --state-dir /var/lib/brain-mcp-updater \
+  --trusted-commit "$deployed_sha" --apply
 ```
-*(Add `--profile tls` or `--profile tunnel` if you use those profiles. Your `/data/vault` volume is untouched across rebuilds, and SQLite schema migrations run automatically on startup.)*
+
+The persistent state records the exact deployed commit, local image ID and
+volume. Later invocations omit `--trusted-commit`:
+
+```bash
+sudo python3 /opt/brain-mcp/deploy/auto-update.py \
+  --project-dir /opt/brain-mcp \
+  --state-dir /var/lib/brain-mcp-updater --apply
+```
+
+The updater uses an exclusive host lock and delays repeated attempts at the
+same failing commit by at least one hour. All source is exported into an
+isolated temporary checkout. It runs the frozen-lockfile build and full
+TypeScript/test suite (plus updater regressions) in an isolated validation
+image with networking disabled during tests; then builds the production
+candidate. The live service remains up during these stages. An unhealthy
+live service, locally changed deployment identity, changed Compose
+environment, or non-fast-forward upstream history stops the automatic
+workflow. The original checkout, Compose file and `.env` are never edited.
+The updater itself is **not** self-replaced; install reviewed updates to this
+host script separately.
+
+#### Backup, promotion and recovery
+
+After validation only, the updater:
+
+1. Retains the exact previously running image, journals the pending
+   transaction, stops Brain, and verifies that no running container mounts
+   the live volume.
+2. Streams a private, full offline backup to the state directory and checks
+   that the complete bundle manifest is present.
+3. Restores it with the **old** image's restore implementation into a fresh
+   private replacement volume, establishing an independently recoverable
+   copy before any candidate schema migration.
+4. Starts the new image against that replacement volume in a separate,
+   non-published, network-isolated container without production credentials.
+   Requires Docker health, the Brain HTTP health response, and an actual MCP
+   initialize/ping round trip; then stops the isolated service.
+5. Applies a private Compose override referencing the exact candidate image
+   ID and replacement volume. It recreates only Brain, preserving existing
+   reverse proxy/tunnel services, and checks its health again.
+
+The original volume and complete backup are retained after successful
+promotion. A failed/interrupted transaction restores the **previous image
+against its untouched previous volume**, not an old binary against a
+migrated database. The failed candidate volume is retained separately,
+including any writes it accepted before a public health failure: automatic
+rollback does not silently merge those writes into the previous vault.
+If necessary, pause writes and inspect/reconcile the preserved candidate
+manually. Power loss or a killed process leaves a durable journal; the next
+`--apply` invocation recovers before attempting another update. If a
+concurrent local Compose/.env edit or unknown deployment prevents recovery,
+restore the original configuration first and run `--apply` again; both
+volumes and the journal are retained.
+
+**Downtime is required** for the offline backup, verified restore, migration
+and health gates. Duration depends on vault size and candidate startup.
+Allocate disk space for the backup, old and replacement volumes, and build
+images. The updater does not auto-delete previous volumes, completed
+backups, failed candidates or retained images. Keep protected off-host
+backups and manage retention manually only after validating recovery.
+
+#### Keep using the managed Compose configuration
+
+After a promotion or rollback, the active image/volume mapping lives in
+`/var/lib/brain-mcp-updater/compose.override.json`, not the original
+Compose file. To inspect logs or restart the active managed deployment,
+use the **same current project name** recorded in
+`/var/lib/brain-mcp-updater/state.json`:
+
+```bash
+cd /opt/brain-mcp
+project=$(sudo python3 -c 'import json; print(json.load(open("/var/lib/brain-mcp-updater/state.json"))["project"])')
+docker compose -p "$project" -f docker-compose.yml \
+  -f /var/lib/brain-mcp-updater/compose.override.json logs -f ai-brain-vault
+docker compose -p "$project" -f docker-compose.yml \
+  -f /var/lib/brain-mcp-updater/compose.override.json up -d --no-build --pull never
+```
+
+Use sudo for those commands if your account cannot read the private updater
+state. Add your original TLS/tunnel profile if needed. Do not use a plain
+`docker compose up --build` or `down -v` after enrollment: the original
+Compose file refers to the previous volume. Before a manual upgrade or
+configuration change, disable the timer and coordinate the active mapping.
+
+#### Optional systemd scheduling
+
+Reviewed examples are provided in `deploy/brain-mcp-updater.service` and
+`deploy/brain-mcp-updater.timer` (checks every 15 minutes with up to 2 minutes of jitter; builds only on a new commit). Adapt their absolute paths/account, first
+complete enrollment (above), and explicitly install/enable them if wanted:
+
+```bash
+sudo install -m 0644 deploy/brain-mcp-updater.service /etc/systemd/system/
+sudo install -m 0644 deploy/brain-mcp-updater.timer /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now brain-mcp-updater.timer
+systemctl list-timers brain-mcp-updater.timer
+sudo journalctl -u brain-mcp-updater.service -n 40
+```
+
+To stop scheduled updates: `sudo systemctl disable --now brain-mcp-updater.timer`.
+The oneshot service runs with the host's Docker privileges (effectively
+root-equivalent); production container privileges remain unchanged. The
+updater logs only stages, commit IDs, and generic command errors, not raw
+environment/configuration, vault contents or command output.
+
+Offline command-boundary updater regressions can be run with
+`python3 -m unittest discover -s tests -p test_auto_update.py`. Those mock
+tests do not prove compatibility with your specific Docker daemon; first
+exercise an update on a disposable deployment and restore test data before
+enabling the production timer.
+
+### Manual upgrade (unmanaged deployments only)
+
+For operators not enrolled in the auto updater, first make a verified offline
+backup using the documented procedure above. Then, from a clean checkout:
+
+```bash
+git pull --ff-only
+docker compose build ai-brain-vault
+docker compose up -d --wait
+```
+
+Add `--profile tls` or `--profile tunnel` if you use those profiles. Schema
+migrations run on startup. A rollback to old code may require restoring the
+previous complete backup into a fresh vault rather than starting old code
+against the migrated database.
 
 ---
 

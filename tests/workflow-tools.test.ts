@@ -47,7 +47,7 @@ async function connect(engine:VaultEngine,authIdentity:string|null="workflow:tes
   return {call,close:async()=>{await client.close();await server.close();}};
 }
 function snapshot(engine:VaultEngine) {
-  return ["notes","facts","tasks","work_claims","handoffs","memory_state","synapses","code_files","verifications","telemetry"].map(table=>
+  return ["notes","facts","tasks","work_claims","handoffs","memory_state","synapses","code_files","verifications","verification_resolutions","telemetry"].map(table=>
     [table,engine.vdb.db.prepare(`SELECT * FROM ${table} ORDER BY rowid`).all()]);
 }
 
@@ -186,4 +186,123 @@ describe("compact read-only coding and handoff workflow tools",()=>{
       expect(res.data.facts).toEqual(expect.arrayContaining([expect.objectContaining({fact:expect.stringContaining("[REDACTED:GITHUB_TOKEN]")})]));
     }finally{await api.close();engine.close();}
   });
+
+  it("keeps exact-commit facts ahead of general facts while reserving warnings, constraints, and unresolved file evidence under tight budgets",async()=>{
+    const {engine,vault,repo,sha}=fixture();const api=await connect(engine);
+    try {
+      for(let i=0;i<25;i++) upsertAtomicFact(engine.vdb,vault,{project:"alpha",entity:`general-${i}`,fact:`GENERAL_${i} ${"ordinary text ".repeat(12)}`});
+      for(let i=0;i<14;i++) upsertAtomicFact(engine.vdb,vault,{project:"alpha",entity:`commit-${i}`,fact:`EXACT_${i}`,commitSha:sha});
+      upsertAtomicFact(engine.vdb,vault,{project:"alpha",entity:"security-policy",fact:"Never log credentials."});
+      engine.vdb.db.prepare("INSERT INTO verifications(target_type,target_id,status,issue_kind,checked_at) VALUES ('note','chk-alpha','drifted','review-required',?)").run(new Date().toISOString());
+      const args={project:"alpha",agent_id:"me",repo_root:repo,commit_sha:sha,files:["a.ts","b.ts","missing.ts"]};
+      const before=snapshot(engine);
+      const small=await api.call("vault_preflight",{...args,budget_tokens:950});
+      expect(small.data.readiness).toBe("review_required");
+      expect(small.data.files[0]).toMatchObject({file:"missing.ts",state:"not_indexed"});
+      expect(small.data.refreshIssues[0]).toMatchObject({targetId:"chk-alpha",status:"drifted"});
+      expect(small.data.facts).toEqual(expect.arrayContaining([expect.objectContaining({fact:"Never log credentials."}),expect.objectContaining({fact:expect.stringMatching(/^EXACT_/),commitSha:sha})]));
+      expect(small.data.truncated).toBe(true);
+      expect(small.data.evidenceIncomplete).toBe(true);
+      expect(estimateTokens(small.text)).toBeLessThanOrEqual(950);
+      // A focused page is a bounded advisory snapshot, never a new ready state.
+      let offset=0;const observed:any[]=[];
+      do {
+        const page=await api.call("vault_preflight",{...args,detail_section:"facts",offset,budget_tokens:700});
+        expect(page.result.isError).not.toBe(true);expect(estimateTokens(page.text)).toBeLessThanOrEqual(700);
+        expect(page.data).toMatchObject({offset,total:42,detailSection:"facts",readiness:"review_required",agentIdentity:"caller_supplied"});
+        expect(JSON.parse(page.text)).toEqual(page.data);
+        observed.push(...page.data.facts);const next=page.data.nextOffset;
+        if(next===null) break;
+        expect(next).toBeGreaterThan(offset);offset=next;
+      }while(offset<100);
+      expect(observed.length).toBe(42);expect(new Set(observed.map(f=>f.id)).size).toBe(42);
+      expect(observed.slice(0,15).every(f=>f.commitSha===sha)).toBe(true);
+      expect(observed.slice(15).every(f=>f.commitSha===null)).toBe(true);
+      expect(snapshot(engine)).toEqual(before);
+      const tiny=await api.call("vault_preflight",{...args,files:["a.ts"],budget_tokens:300,detail_section:"facts"});
+      expect(estimateTokens(tiny.text)).toBeLessThanOrEqual(300);expect(tiny.data.readiness).toBe("review_required");
+      const malformed=await api.call("vault_preflight",{...args,offset:1});expect(malformed.result.isError).toBe(true);
+    }finally{await api.close();engine.close();}
+  });
+
+  it("omits archived, superseded, foreign, draft, expired and malformed-expiry source facts instead of treating them as current",async()=>{
+    const {engine,vault,repo,sha}=fixture();const api=await connect(engine);
+    try {
+      const source=(id:string)=>engine.write({id,type:"note",title:`Source ${id}`,project:"alpha",tldr:"Source note",body:"# Source note"});
+      for(const id of ["archived-source","superseded-source","draft-source","expired-source","malformed-source","valid-source"]) source(id);
+      engine.vdb.db.prepare("UPDATE notes SET is_archived=1,status='archived' WHERE id='archived-source'").run();
+      engine.vdb.db.prepare("UPDATE notes SET superseded_by='valid-source' WHERE id='superseded-source'").run();
+      engine.vdb.db.prepare("UPDATE notes SET status='draft' WHERE id='draft-source'").run();
+      engine.vdb.db.prepare("UPDATE notes SET expires_at='2020-01-01' WHERE id='expired-source'").run();
+      engine.vdb.db.prepare("UPDATE notes SET expires_at='not-a-date' WHERE id='malformed-source'").run();
+      for(const id of ["archived-source","superseded-source","draft-source","expired-source","malformed-source","chk-other"]) {
+        upsertAtomicFact(engine.vdb,vault,{project:"alpha",entity:id,fact:`OBSOLETE_SOURCE_${id}`,sourceNote:id,commitSha:sha});
+      }
+      upsertAtomicFact(engine.vdb,vault,{project:"alpha",entity:"active-link",fact:"VALID_SCOPED_FACT",sourceNote:"valid-source",commitSha:sha});
+      const past=upsertAtomicFact(engine.vdb,vault,{project:"alpha",entity:"superseded-fact",fact:"OBSOLETE_FACT_MARKER",commitSha:sha}).record.id;
+      engine.vdb.db.prepare("UPDATE facts SET superseded_by='replacement' WHERE id=?").run(past);
+      const before=snapshot(engine);
+      const args={project:"alpha",agent_id:"me",repo_root:repo,commit_sha:sha,files:["a.ts"],budget_tokens:2000};
+      const res=await api.call("vault_preflight",args);
+      expect(res.data).toMatchObject({readiness:"review_required",counts:{activeFacts:3,staleSourceFacts:7}});
+      expect(res.data.reasons).toContain("stale_fact_sources_omitted");
+      expect(res.data.facts).toEqual(expect.arrayContaining([expect.objectContaining({fact:"VALID_SCOPED_FACT",sourceNote:"valid-source"})]));
+      expect(res.text).not.toMatch(/OBSOLETE_|chk-other|archived-source|superseded-source|draft-source|expired-source|malformed-source/);
+      const focused=await api.call("vault_preflight",{...args,detail_section:"facts"});
+      expect(focused.data.total).toBe(3);expect(focused.text).not.toMatch(/OBSOLETE_|chk-other/);
+      expect(snapshot(engine)).toEqual(before);
+    }finally{await api.close();engine.close();}
+  });
+
+  it("requires valid cached digest evidence and recognizes claim-only and completed-task-only projects",async()=>{
+    const {engine,vault,repo,sha}=fixture();const api=await connect(engine);
+    try {
+      engine.vdb.db.prepare("UPDATE code_files SET content_hash='garbage' WHERE repo_root=? AND rel_path='a.ts'").run(repo);
+      engine.vdb.db.prepare("UPDATE code_files SET content='corrupted bytes' WHERE repo_root=? AND rel_path='b.ts'").run(repo);
+      const args={project:"alpha",agent_id:"me",repo_root:repo,commit_sha:sha,files:["a.ts","b.ts"],budget_tokens:1500};
+      const bad=await api.call("vault_preflight",args);
+      expect(bad.data).toMatchObject({readiness:"review_required",indexState:"mixed_index",counts:{unresolvedFiles:2},index:{invalidContentHashFiles:1}});
+      expect(bad.data.files).toEqual([expect.objectContaining({file:"a.ts",state:"invalid_content_hash",contentHash:null}),expect.objectContaining({file:"b.ts",state:"content_hash_mismatch",contentHash:null})]);
+      expect(bad.text).not.toContain("corrupted bytes");expect(bad.text).not.toContain("garbage");
+      // Older imported SQLite snapshots may lack the current NOT NULL
+      // constraint. The real MCP path must fail closed even for a NULL digest.
+      engine.vdb.db.exec("ALTER TABLE code_files DROP COLUMN content_hash; ALTER TABLE code_files ADD COLUMN content_hash TEXT");
+      const nul=await api.call("vault_preflight",args);
+      expect(nul.data).toMatchObject({readiness:"review_required",indexState:"mixed_index",counts:{unresolvedFiles:2},index:{invalidContentHashFiles:2}});
+      expect(nul.data.files.every((f:any)=>f.state==="invalid_content_hash"&&f.contentHash===null)).toBe(true);
+      const c=claimWork(engine.vdb,vault,{project:"claims-only",repoRoot:repo,commitSha:sha,agentId:"other-agent",authIdentity:"workflow:test",resources:["a.ts"]});expect(c.ok).toBe(true);
+      addTask(engine.vdb,vault,{project:"done-only",id:"completed-task",title:"Completed task"});
+      engine.vdb.db.prepare("UPDATE tasks SET status='done' WHERE id='completed-task'").run();
+      const claims=await api.call("vault_preflight",{...args,project:"claims-only"});expect(claims.data.readiness).toBe("conflict");expect(claims.data.counts.conflicts).toBeGreaterThan(0);
+      const completed=await api.call("vault_preflight",{...args,project:"done-only"});expect(completed.data.status).toBe("ok");expect(completed.data.counts.openTasks).toBe(0);
+      const handoff=await api.call("vault_handoff_brief",{project:"done-only",agent_id:"me"});expect(handoff.data.readiness).toBe("no_open_handoffs");expect(handoff.data.reason).toBeUndefined();
+      const own=claimWork(engine.vdb,vault,{project:"alpha",repoRoot:repo,commitSha:sha,agentId:"me",authIdentity:"workflow:test",resources:["remote.ts"]});expect(own.ok).toBe(true);
+      const untrusted=await connect(engine,null);
+      try {
+        const unauth=await untrusted.call("vault_preflight",{...args,files:["remote.ts"]});expect(unauth.data.readiness).toBe("conflict");
+        expect(unauth.data.agentIdentity).toBe("caller_supplied");expect(unauth.data.reasons).toContain("agent_principal_unverified");
+      }finally{await untrusted.close();}
+    }finally{await api.close();engine.close();}
+  });
+
+  it("pages handoff blockers and never emits an acceptance template for an incomplete required bundle",async()=>{
+    const {engine,vault,repo,sha}=fixture();const api=await connect(engine);
+    try {
+      const h=createHandoff(engine.vdb,vault,{fromAgent:"sender",toAgent:"me",project:"alpha",repoRoot:repo,commitSha:sha,summary:"Review at next checkpoint",files:["a.ts"],nextActions:["Review fixture"],blockers:Array.from({length:24},(_,i)=>`Blocker ${i} check policy before editing`)}).handoff;
+      const args={project:"alpha",agent_id:"me",handoff_id:h.id,budget_tokens:550};
+      const before=snapshot(engine);const brief=await api.call("vault_handoff_brief",args);
+      expect(brief.data.readiness).toBe("blocked");expect(brief.data.acceptanceTemplate).toBeUndefined();expect(brief.data.evidenceIncomplete).toBe(true);
+      const blockers:string[]=[];let offset=0;
+      do{
+        const page=await api.call("vault_handoff_brief",{...args,detail_section:"blockers",offset});
+        expect(page.data.readiness).toBe("blocked");expect(page.data.acceptanceTemplate).toBeUndefined();expect(estimateTokens(page.text)).toBeLessThanOrEqual(550);
+        blockers.push(...page.data.blockers);const next=page.data.nextOffset;if(next===null)break;expect(next).toBeGreaterThan(offset);offset=next;
+      }while(offset<24);
+      expect(blockers).toHaveLength(24);expect(new Set(blockers).size).toBe(24);expect(snapshot(engine)).toEqual(before);
+      const ready=createHandoff(engine.vdb,vault,{fromAgent:"sender",toAgent:"me",project:"alpha",repoRoot:repo,commitSha:sha,summary:"Ready but many next actions",files:["b.ts"],nextActions:[...Array(20).keys()].map(i=>`Review item ${i}`)}).handoff;
+      const partial=await api.call("vault_handoff_brief",{...args,handoff_id:ready.id,budget_tokens:1200});
+      expect(partial.data.evidenceIncomplete).toBe(true);expect(partial.data.readiness).toBe("review_required");expect(partial.data.acceptanceTemplate).toBeUndefined();
+    }finally{await api.close();engine.close();}
+  });
+
 });

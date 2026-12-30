@@ -7,7 +7,7 @@ import type { ToolPackContext } from "./shared.js";
 export function registerContextToolPack(ctx: ToolPackContext): void {
   const { server, engine, readOnly, runLogged } = ctx;
   server.registerTool("vault_context", {
-    description: "One-call task context: exact project checkpoint, active facts, ranked notes and bounded sections. Optional exact cached code symbols at the checkpoint SHA. Never learns or fetches remotely.",
+    description: "One-call task context: exact project checkpoint, task-relevant active facts, ranked current sections (history when requested) and explicitly requested cached code symbols at the checkpoint SHA prioritized within budget. Never learns or fetches remotely.",
     inputSchema: {
       project: z.string().trim().min(1).max(128),
       task: z.string().trim().min(1).max(1024),

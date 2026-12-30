@@ -1,7 +1,12 @@
 node_modules/
 dist/
 coverage/
+__pycache__/
+*.pyc
 .vault/
 .env
 .env.*
 !.env.example
+# Seed Markdown files already tracked remain tracked; don't accidentally add
+# a live vault's new notes/media/database to a public source checkout.
+vault/**

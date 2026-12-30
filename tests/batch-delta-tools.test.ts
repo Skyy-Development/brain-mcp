@@ -3,7 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { estimateTokens } from "../src/core/tokens.js";
 import { createVaultMcpServer } from "../src/mcp/server.js";
 import { VaultEngine } from "../src/store/engine.js";
@@ -154,6 +154,93 @@ describe("vault_batch and vault_delta", () => {
         project, operations: [{ op: "read", id: note.id, known_rev: note.rev }], budget_tokens: 500,
       }});
       expect(json(cached, 500)).toMatchObject({ status: "not_modified", items: [{ status: "not_modified", id: note.id, rev: note.rev }] });
+    });
+  });
+
+  it("redistributes spare tokens across heterogeneous operations instead of stranding them", async () => {
+    await withClient(async (engine, client, root) => {
+      const fixtureIds: string[] = [];
+      for (let i = 0; i < 5; i++) fixtureIds.push(engine.write({
+        id: `n-work-conserving-${i}`, project, force: true,
+        title: `Unique allocation fixture ${i}`,
+        tldr: `Allocation item ${i}. ` + "Each archived benchmark confirms this measured rendering optimization. ".repeat(5),
+        body: "## Details\n" + "Allocation information. ".repeat(12),
+      }).id);
+      await new Promise<void>(resolve => setImmediate(resolve));
+      const first = getNoteByIdOrPath(engine.vdb.db, fixtureIds[0]!)!;
+      const operations = [
+        { op: "search", query: "Unique allocation fixture", limit: 5, depth: "snippets" },
+        { op: "read", id: first.id, known_rev: first.rev },
+        { op: "facts", entity: "missing-entity" },
+        { op: "tasks", status: "done" },
+      ];
+      const before = snapshot(engine);
+      const measured = json(await client.callTool({ name: "vault_batch", arguments: { project, operations, budget_tokens: 1200 } }), 1200);
+      console.log(JSON.stringify({ workConservingBatch: { served: measured.tokensServed, remaining: measured.budget.remainingTokens, hits: measured.items[0]?.records?.length, requestedHits: 5 } }));
+      expect(measured.items[0]).toMatchObject({ status: "ok", totalMatched: 5, hasMore: false });
+      expect(measured.items[0].records).toHaveLength(5);
+      expect(measured.items[0].truncated).toBeUndefined();
+      expect(measured.items[0].records.map((r: any) => r.id).sort()).toEqual(fixtureIds.sort());
+      expect(measured.omittedIndices).toEqual([]);
+      expect(measured.items.map((item: any) => item.index)).toEqual([0, 1, 2, 3]);
+      expect(snapshot(engine)).toEqual(before);
+    });
+  });
+
+  it("reuses prepared reads, preserves duplicate-ID operations, and respects hard per-item caps", async () => {
+    await withClient(async (engine, client, root) => {
+      const fixture = engine.write({
+        id: "n-allocation-large", project, force: true, title: "Long allocation fixture",
+        tldr: "A large reading fixture.",
+        body: "## First\n" + "long measured content with whitespace, escaping and wave 🌊 \" \n".repeat(900) +
+          "\n## Last\nA requested short section remains independent.",
+      });
+      const { note } = seed(engine, root);
+      await new Promise<void>(resolve => setImmediate(resolve));
+      const operations = [
+        { op: "read", id: fixture.id, level: "full", max_tokens: 300 },
+        { op: "read", id: fixture.id, sections: ["Last"], max_tokens: 450 },
+        { op: "read", id: note.id, known_rev: note.rev },
+        { op: "facts", entity: "missing-entity" },
+        { op: "tasks", status: "done" },
+        { op: "read", id: fixture.id, known_rev: fixture.rev },
+      ];
+      const before = snapshot(engine);
+      const readSpy = vi.spyOn(engine, "read");
+      try {
+        const measured = json(await client.callTool({ name: "vault_batch", arguments: { project, operations, budget_tokens: 1200, format: "structured" } }), 1200);
+        expect(measured.omittedIndices).toEqual([]);
+        expect(measured.items.map((item: any) => item.index)).toEqual([0, 1, 2, 3, 4, 5]);
+        expect(measured.items[0]).toMatchObject({ id: fixture.id, status: "ok", truncated: true });
+        expect(estimateTokens(JSON.stringify(measured.items[0]))).toBeLessThanOrEqual(300);
+        expect(estimateTokens(JSON.stringify(measured.items[0]))).toBeGreaterThan(220);
+        expect(measured.items[1]).toMatchObject({ id: fixture.id, status: "ok" });
+        expect(measured.items[1].content).toContain("A requested short section remains independent.");
+        expect(measured.items[5]).toMatchObject({ id: fixture.id, status: "not_modified" });
+        // Only the two actual file/section reads, never one more on rebudgeting;
+        // conditional revision lookups use compact note metadata.
+        expect(readSpy).toHaveBeenCalledTimes(2);
+        expect(snapshot(engine)).toEqual(before);
+      } finally {
+        readSpy.mockRestore();
+      }
+
+      // Tiny envelopes may omit whole operations but may never silently lose
+      // indices, reorder duplicate IDs, or claim a clipped result is complete.
+      for (const budget of [180, 230, 450]) {
+        const measured = json(await client.callTool({ name: "vault_batch", arguments: { project, operations, budget_tokens: budget, format: "structured" } }), budget);
+        const returned = measured.items.map((item: any) => item.index);
+        console.log(JSON.stringify({ lowBudgetBatch: { budget, served: measured.tokensServed, omitted: measured.omittedIndices, returned } }));
+        expect(returned).toEqual([...returned].sort((a, b) => a - b));
+        expect(measured.omittedIndices).toEqual([...measured.omittedIndices].sort((a, b) => a - b));
+        expect([...returned, ...measured.omittedIndices].sort((a, b) => a - b)).toEqual([0, 1, 2, 3, 4, 5]);
+        expect(measured.truncated).toBe(true);
+        if (budget === 450) {
+          expect(measured.omittedIndices).toEqual([]);
+          expect(measured.budget.remainingTokens).toBeLessThanOrEqual(6);
+        }
+        expect(snapshot(engine)).toEqual(before);
+      }
     });
   });
 

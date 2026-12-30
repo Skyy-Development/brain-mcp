@@ -1,0 +1,15 @@
+[Unit]
+Description=Validate and update Brain MCP (opt-in host updater)
+After=docker.service network-online.target
+Wants=network-online.target
+Requires=docker.service
+
+[Service]
+Type=oneshot
+# Review installation/state paths before enabling. Complete --trusted-commit enrollment first.
+WorkingDirectory=/opt/brain-mcp
+ExecStart=/usr/bin/python3 /opt/brain-mcp/deploy/auto-update.py --project-dir /opt/brain-mcp --state-dir /var/lib/brain-mcp-updater --apply
+UMask=0077
+NoNewPrivileges=true
+TimeoutStartSec=5h
+TimeoutStopSec=15min

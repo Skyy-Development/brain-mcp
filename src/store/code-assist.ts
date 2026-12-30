@@ -184,6 +184,53 @@ export function looksLikeTestFile(file: string): boolean {
     /\.(?:[mc]?[jt]sx?|py|rs|go|java|kt|c|cc|cpp)$/.test(basename);
 }
 
+export type ImpactCategory = "impacted" | "candidateTests";
+export interface ImpactNode { category: ImpactCategory; node: DependencyNode }
+
+/**
+ * A deterministic output priority for impact reports, independent of graph
+ * traversal limits. Preserve BFS depth, then alternate production/test nodes
+ * at each depth. Within a category visit changed origins round-robin so one
+ * prolific seed cannot crowd out every other seed at the same distance.
+ */
+export function prioritizeImpactNodes(nodes: DependencyNode[]): ImpactNode[] {
+  const depths = new Map<number, Record<ImpactCategory, Map<string, DependencyNode[]>>>();
+  for (const node of nodes) {
+    const isTest = looksLikeTestFile(node.file);
+    if (!isTest && node.depth === 0) continue;
+    const category = isTest ? "candidateTests" : "impacted";
+    let level = depths.get(node.depth);
+    if (!level) {
+      level = { impacted: new Map(), candidateTests: new Map() };
+      depths.set(node.depth, level);
+    }
+    const group = level[category];
+    const queue = group.get(node.origin);
+    if (queue) queue.push(node);
+    else group.set(node.origin, [node]);
+  }
+  function alternateOrigins(groups: Map<string, DependencyNode[]>): DependencyNode[] {
+    const queues = [...groups.values()];
+    const count = queues.reduce((sum, q) => sum + q.length, 0);
+    const result: DependencyNode[] = [];
+    for (let i = 0; result.length < count; i++) {
+      for (const queue of queues) if (queue[i]) result.push(queue[i]!);
+    }
+    return result;
+  }
+  const result: ImpactNode[] = [];
+  for (const depth of [...depths.keys()].sort((a, b) => a - b)) {
+    const level = depths.get(depth)!;
+    const impacted = alternateOrigins(level.impacted);
+    const tests = alternateOrigins(level.candidateTests);
+    for (let i = 0; i < Math.max(impacted.length, tests.length); i++) {
+      if (impacted[i]) result.push({ category: "impacted", node: impacted[i]! });
+      if (tests[i]) result.push({ category: "candidateTests", node: tests[i]! });
+    }
+  }
+  return result;
+}
+
 export interface RepoMapRow { path: string; files: number; lines: number }
 export interface RepoLanguageRow { language: string; files: number; lines: number }
 export interface RepoSummary {

@@ -5,6 +5,7 @@ import { expect, it, vi } from "vitest";
 import { startHttpMcpServer } from "../src/mcp/http.js";
 import { VaultEngine } from "../src/store/engine.js";
 import * as verifier from "../src/store/verifier.js";
+import { buildVaultConnectInstructions } from "../src/mcp/server.js";
 
 it("keeps refresh guidance on initialize but skips refresh-queue construction on ordinary stateless HTTP requests", async () => {
   const root = mkdtempSync(path.join(tmpdir(), "vault-http-efficiency-"));
@@ -30,6 +31,24 @@ it("keeps refresh guidance on initialize but skips refresh-queue construction on
     engine.close();
     rmSync(root, { recursive: true, force: true });
   }
+});
+
+it("keeps initialize guidance short and allows explicit connector-side deduplication opt-out", () => {
+  const root = mkdtempSync(path.join(tmpdir(), "vault-connect-guidance-"));
+  const engine = new VaultEngine(root);
+  engine.init();
+  try {
+    engine.write({id:"con-refresh-fixture",type:"concept",project:"fixture",title:"Refresh fixture",tldr:"Fixture",body:"## Current\nFixture",force:true});
+    verifier.requestRefresh(engine.vdb,{targetType:"note",targetId:"con-refresh-fixture",reason:"Long diagnostic evidence ".repeat(18),evidencePath:"con-refresh-fixture"});
+    vi.stubEnv("VAULT_CONNECT_GUIDANCE", "");
+    const instructions = buildVaultConnectInstructions(engine)!;
+    expect(instructions).toContain("[BRAIN_REFRESH_REQUEST]");
+    expect(instructions).toContain("con-refresh-fixture");
+    expect(instructions).not.toContain("Long diagnostic evidence");
+    expect(Buffer.byteLength(instructions)).toBeLessThan(350);
+    vi.stubEnv("VAULT_CONNECT_GUIDANCE", "off");
+    expect(buildVaultConnectInstructions(engine)).toBeUndefined();
+  } finally { vi.unstubAllEnvs(); engine.close(); rmSync(root,{recursive:true,force:true}); }
 });
 
 it("keeps JSON fallback by default and avoids duplicate text in explicitly opted-in structured clients", async () => {

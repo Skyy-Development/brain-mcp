@@ -10,6 +10,10 @@ import type { ToolPackContext, ToolTextResult } from "./shared.js";
 
 type RecordShape = Record<string, unknown>;
 type Fits = (item: RecordShape) => boolean;
+// Retrieval is done once; only compact representations are re-rendered as
+// spare budget becomes available during the allocation passes.
+type PreparedOperation = (fits: Fits) => RecordShape;
+const fixed = (value: RecordShape): PreparedOperation => () => value;
 const idSchema = z.string().trim().min(1).max(512);
 const projectSchema = z.string().trim().min(1).max(128).refine(project => {
   const normalized = normalizeProjectSlug(project);
@@ -82,7 +86,7 @@ interface ListEntry {
   small: RecordShape;
 }
 
-/** Greedy ordered list: never imply a clipped/omitted row was a complete result. */
+/** Fill the ordered prefix first, then upgrade compact rows to full records. */
 function fitList(
   base: RecordShape,
   entries: ListEntry[],
@@ -91,7 +95,7 @@ function fitList(
   exactCount = true,
 ): RecordShape {
   const records: RecordShape[] = [];
-  let shortened = false;
+  const fullRows: boolean[] = [];
   const make = (values: RecordShape[], clippedAny: boolean) => ({
     ...base,
     status: matchedCount ? "ok" : "no_match",
@@ -100,21 +104,28 @@ function fitList(
     hasMore: values.length < matchedCount,
     ...(clippedAny || values.length < entries.length ? { truncated: true } : {}),
   });
+  // Choose the shortest truthful form of each row. Filling early rows with
+  // detail before reserving room for later IDs can strand requested matches.
+  let compactCount = 0;
   for (const entry of entries) {
-    if (fits(make([...records, entry.full], shortened))) {
-      records.push(entry.full);
-    } else {
-      const small = { ...entry.small, truncated: true };
-      if (fits(make([...records, small], true))) {
-        records.push(small);
-        shortened = true;
-      } else {
-        shortened = true;
-        break;
-      }
+    const small = { ...entry.small, truncated: true };
+    const useFull = tokens(entry.full) <= tokens(small);
+    const value = useFull ? entry.full : small;
+    if (!fits(make([...records, value], compactCount > 0 || !useFull))) break;
+    records.push(value);
+    fullRows.push(useFull);
+    if (!useFull) compactCount++;
+  }
+  for (let i = 0; i < records.length && compactCount; i++) {
+    if (fullRows[i]) continue;
+    const candidate = records.slice();
+    candidate[i] = entries[i]!.full;
+    if (fits(make(candidate, compactCount > 1))) {
+      records[i] = candidate[i]!;
+      compactCount--;
     }
   }
-  return make(records, shortened);
+  return make(records, compactCount > 0);
 }
 
 function boundedText(
@@ -136,54 +147,56 @@ function boundedText(
   return best;
 }
 
-function readOperation(engine: VaultEngine, project: string, op: Operation, index: number, fits: Fits, allowance: number): RecordShape {
+function prepareReadOperation(engine: VaultEngine, project: string, op: Operation, index: number, cap: number): PreparedOperation {
   const base = { index, op: "read" };
-  if (!op.id) return { ...base, status: "error", reason: "NOTE_ID_REQUIRED" };
+  if (!op.id) return fixed({ ...base, status: "error", reason: "NOTE_ID_REQUIRED" });
   const note = getNoteByIdOrPath(engine.vdb.db, op.id);
   if (!note || !visibleNote(note, project, op.include_archived)) {
     // Deliberately do not distinguish another project's ID from absent IDs.
-    return { ...base, status: "not_found", id: op.id, reason: "NOTE_NOT_IN_SCOPE" };
+    return fixed({ ...base, status: "not_found", id: op.id, reason: "NOTE_NOT_IN_SCOPE" });
   }
   if (op.known_hash && op.known_rev === undefined) {
-    return { ...base, ...identity(note), status: "error", reason: "HASH_REQUIRES_REV" };
+    return fixed({ ...base, ...identity(note), status: "error", reason: "HASH_REQUIRES_REV" });
   }
-  if (op.sections && op.line_range) return { ...base, status: "error", reason: "CONFLICTING_SELECTORS" };
-  if (op.line_range && op.line_range[0]! > op.line_range[1]!) return { ...base, status: "error", reason: "INVALID_RANGE" };
+  if (op.sections && op.line_range) return fixed({ ...base, status: "error", reason: "CONFLICTING_SELECTORS" });
+  if (op.line_range && op.line_range[0]! > op.line_range[1]!) return fixed({ ...base, status: "error", reason: "INVALID_RANGE" });
   const level = op.level ?? (op.sections || op.line_range ? "section" : "summary");
   if (op.include_toc && level !== "meta" && level !== "summary") {
-    return { ...base, status: "error", reason: "TOC_REQUIRES_META_OR_SUMMARY" };
+    return fixed({ ...base, status: "error", reason: "TOC_REQUIRES_META_OR_SUMMARY" });
   }
   if (level !== "section" && (op.sections || op.line_range)) {
-    return { ...base, status: "error", reason: "SELECTOR_REQUIRES_SECTION_LEVEL" };
+    return fixed({ ...base, status: "error", reason: "SELECTOR_REQUIRES_SECTION_LEVEL" });
   }
   const id = identity(note);
   const mismatch = op.known_hash !== undefined && note.contentHash.toLowerCase() !== op.known_hash.toLowerCase();
   const same = op.known_rev === note.rev && !mismatch;
   const revisionMismatch = (op.known_rev !== undefined && op.known_rev > note.rev) || (op.known_rev === note.rev && mismatch);
-  if (same && level !== "section") return { ...base, ...id, status: "not_modified" };
+  if (same && level !== "section") return fixed({ ...base, ...id, status: "not_modified" });
 
   if (level === "meta" || level === "summary") {
     const row = { ...base, status: "ok", ...compactRecord(note), ...(revisionMismatch ? { revisionMismatch: true } : {}) };
     // Structured note metadata needs no repeated formatted headers or link scans.
-    let result: RecordShape = level === "meta" || !note.summary.trim() || note.summary.trim() === note.tldr.trim()
-      ? row : boundedText(row, "summary", note.summary, fits);
-    if (!fits(result)) {
-      result = { ...row, title: clipped(note.title, 20), tldr: clipped(note.tldr, 36), truncated: true };
-      if (level === "summary" && note.summary.trim() && note.summary.trim() !== note.tldr.trim()) {
-        result = boundedText(result, "summary", note.summary, fits);
+    const headings = op.include_toc ? getNoteSections(engine.vdb.db, note.id).map(section => section.headingPath) : [];
+    return fits => {
+      let result: RecordShape = level === "meta" || !note.summary.trim() || note.summary.trim() === note.tldr.trim()
+        ? row : boundedText(row, "summary", note.summary, fits);
+      if (!fits(result)) {
+        result = { ...row, title: clipped(note.title, 20), tldr: clipped(note.tldr, 36), truncated: true };
+        if (level === "summary" && note.summary.trim() && note.summary.trim() !== note.tldr.trim()) {
+          result = boundedText(result, "summary", note.summary, fits);
+        }
       }
-    }
-    if (op.include_toc) {
-      const toc: string[] = [];
-      const sections = getNoteSections(engine.vdb.db, note.id);
-      for (const section of sections) {
-        const candidate = { ...result, toc: [...toc, section.headingPath], ...(toc.length + 1 < sections.length ? { tocMore: true } : {}) };
-        if (!fits(candidate)) break;
-        toc.push(section.headingPath);
+      if (op.include_toc) {
+        const toc: string[] = [];
+        for (const heading of headings) {
+          const candidate = { ...result, toc: [...toc, heading], ...(toc.length + 1 < headings.length ? { tocMore: true, truncated: true } : {}) };
+          if (!fits(candidate)) break;
+          toc.push(heading);
+        }
+        result = { ...result, toc, ...(toc.length < headings.length ? { tocMore: true, truncated: true } : {}) };
       }
-      result = { ...result, toc, ...(toc.length < sections.length ? { tocMore: true, truncated: true } : {}) };
-    }
-    return result;
+      return result;
+    };
   }
 
   // Existing selector semantics (including same-revision missing-section checks)
@@ -191,11 +204,11 @@ function readOperation(engine: VaultEngine, project: string, op: Operation, inde
   const read = engine.read({
     id: note.id, level, sections: op.sections,
     lineRange: op.line_range ? [op.line_range[0]!, op.line_range[1]!] : undefined,
-    maxTokens: Math.max(50, Math.min(3500, allowance)),
+    maxTokens: Math.max(50, Math.min(3500, cap)),
     ifChangedSinceRev: mismatch ? undefined : op.known_rev,
     includeLinks: false, learn: false,
   });
-  if (read.status === "not_modified") return { ...base, ...id, status: "not_modified" };
+  if (read.status === "not_modified") return fixed({ ...base, ...id, status: "not_modified" });
   const row = {
     ...base, ...id, status: read.status,
     ...(read.notFoundReason ? { reason: read.notFoundReason } : {}),
@@ -203,7 +216,7 @@ function readOperation(engine: VaultEngine, project: string, op: Operation, inde
     ...(read.truncated ? { truncated: true } : {}),
     ...(revisionMismatch || read.revisionMismatch ? { revisionMismatch: true } : {}),
   };
-  return boundedText(row, "content", read.content, fits);
+  return fits => boundedText(row, "content", read.content, fits);
 }
 
 function factEntry(f: FactRecord): ListEntry {
@@ -219,7 +232,7 @@ function factEntry(f: FactRecord): ListEntry {
   };
 }
 
-function executeOperation(engine: VaultEngine, project: string, op: Operation, index: number, fits: Fits, allowance: number): RecordShape {
+function prepareOperation(engine: VaultEngine, project: string, op: Operation, index: number, cap: number): PreparedOperation {
   const db = engine.vdb.db;
   const base = { index, op: op.op };
   const allowed: Record<Operation["op"], string[]> = {
@@ -229,20 +242,20 @@ function executeOperation(engine: VaultEngine, project: string, op: Operation, i
     tasks: ["status","next","include_notes","limit"],
   };
   if (Object.keys(op).some(key => key !== "op" && key !== "max_tokens" && !allowed[op.op].includes(key))) {
-    return { ...base, status: "error", reason: "UNSUPPORTED_OP_FIELD" };
+    return fixed({ ...base, status: "error", reason: "UNSUPPORTED_OP_FIELD" });
   }
   if (op.status && op.op === "search" && !NOTE_STATUSES.includes(op.status as NoteStatus)) {
-    return { ...base, status: "error", reason: "INVALID_NOTE_STATUS" };
+    return fixed({ ...base, status: "error", reason: "INVALID_NOTE_STATUS" });
   }
   if (op.status && op.op === "tasks" && !TASK_STATUSES.includes(op.status as TaskStatus)) {
-    return { ...base, status: "error", reason: "INVALID_TASK_STATUS" };
+    return fixed({ ...base, status: "error", reason: "INVALID_TASK_STATUS" });
   }
-  if (op.op === "read") return readOperation(engine, project, op, index, fits, allowance);
+  if (op.op === "read") return prepareReadOperation(engine, project, op, index, cap);
 
   const limit = op.limit ?? 5;
   if (op.op === "search") {
     if ((op.status === "archived" || op.status === "superseded") && !op.include_archived) {
-      return { ...base, status: "error", reason: "ARCHIVED_REQUIRES_OPT_IN" };
+      return fixed({ ...base, status: "error", reason: "ARCHIVED_REQUIRES_OPT_IN" });
     }
     // Local FTS/tag retrieval only. This avoids generating prose just to parse it,
     // embeddings/model initialization, network, cross-scope graph expansion.
@@ -255,27 +268,30 @@ function executeOperation(engine: VaultEngine, project: string, op: Operation, i
       full: { ...compactRecord(note), ...(op.depth === "snippets" && snippet && snippet !== note.tldr ? { snippet } : {}) },
       small: { ...identity(note), type: note.type, note_status: note.status, title: clipped(note.title, 16), tldr: clipped(note.tldr, 24) },
     }));
-    return fitList(base, entries, found.totalMatched, fits);
+    return fits => fitList(base, entries, found.totalMatched, fits);
   }
   if (op.op === "facts") {
     const rows = listFacts(db, { project, strictProject: true, query: op.query, entity: op.entity, stage: op.stage, limit: limit + 1 });
     // listFacts only supplies a bounded result count. Do not invent a global count.
-    return fitList(base, rows.slice(0, limit).map(factEntry), rows.length, fits, rows.length <= limit);
+    const entries = rows.slice(0, limit).map(factEntry);
+    return fits => fitList(base, entries, rows.length, fits, rows.length <= limit);
   }
-  if (op.next && op.status !== undefined) return { ...base, status: "error", reason: "NEXT_AND_STATUS_CONFLICT" };
+  if (op.next && op.status !== undefined) return fixed({ ...base, status: "error", reason: "NEXT_AND_STATUS_CONFLICT" });
   const rows = op.next ? getNextTasks(db, { project, limit: limit + 1 }) : listTasks(db, { project, status: op.status as TaskStatus | undefined, limit: limit + 1 });
-  return fitList(base, rows.slice(0, limit).map(t => {
+  const entries = rows.slice(0, limit).map(t => {
     const r = { id: t.id, title: t.title, status: t.status, priority: t.priority, ...(t.linkedNote ? { note: t.linkedNote } : {}) };
     return {
       full: { ...r, ...(op.include_notes ? { notes: t.notes } : {}) },
       small: { ...r, title: clipped(t.title, 24), ...(op.include_notes ? { notes: clipped(t.notes, 32) } : {}) },
     };
-  }), rows.length, fits, rows.length <= limit);
+  });
+  return fits => fitList(base, entries, rows.length, fits, rows.length <= limit);
 }
 
 function batchPayload(engine: VaultEngine, project: string, operations: Operation[], budget: number): RecordShape {
-  const items: RecordShape[] = [];
-  const omittedIndices = operations.map((_, i) => i);
+  const slots: Array<RecordShape | undefined> = Array(operations.length).fill(undefined);
+  const prepared: Array<PreparedOperation | undefined> = Array(operations.length).fill(undefined);
+  const caps = operations.map(op => Math.min(op.max_tokens ?? 4000, budget));
 
   function payload(current: RecordShape[], omitted: number[], conservative = false): RecordShape {
     const omittedAny = omitted.length > 0;
@@ -297,44 +313,96 @@ function batchPayload(engine: VaultEngine, project: string, operations: Operatio
     };
   }
 
-  for (let index = 0; index < operations.length; index++) {
+  function currentPayload(index?: number, item?: RecordShape, conservative = true): RecordShape {
+    const items: RecordShape[] = [];
+    const omitted: number[] = [];
+    for (let i = 0; i < operations.length; i++) {
+      const row = i === index ? item : slots[i];
+      if (row) items.push(row);
+      else omitted.push(i);
+    }
+    return payload(items, omitted, conservative);
+  }
+  const spare = () => Math.max(0, budget - envelopeTokens("vault_batch", currentPayload(), budget));
+
+  function allocate(index: number, allowance: number): void {
     const op = operations[index]!;
-    const omitted = omittedIndices.filter(i => i !== index);
-    const globalFits: Fits = item => envelopeTokens("vault_batch", payload([...items, item], omitted, true), budget) <= budget;
+    const previous = slots[index];
     const minimal = { index, op: op.op, status: "partial", truncated: true };
-    if (!globalFits(minimal)) break;
-    const remaining = budget - envelopeTokens("vault_batch", payload(items, omittedIndices, true), budget);
-    const fair = Math.max(tokens(minimal) + 32, Math.floor(remaining / (operations.length - index)));
-    const allowance = Math.min(op.max_tokens ?? 4000, fair);
-    const fits: Fits = item => tokens(item) <= allowance && globalFits(item);
-    // If metadata cannot fit the fair share, use whatever spare global budget
-    // remains for a compact status. Do not execute a second retrieval.
-    if (!fits(minimal)) continue;
+    const globalFits: Fits = item => envelopeTokens("vault_batch", currentPayload(index, item), budget) <= budget;
+    const fits: Fits = item => tokens(item) <= Math.min(caps[index]!, allowance) && globalFits(item);
+    if (!fits(minimal)) return;
+
+    // Lazy preparation avoids querying operations that cannot possibly fit.
+    // Once prepared, even a full-note file read or a failed lookup is reused.
+    let render = prepared[index];
+    if (!render) {
+      try {
+        render = prepareOperation(engine, project, op, index, caps[index]!);
+      } catch (e) {
+        render = fixed({ index, op: op.op, status: "error", error: { code: errorInfo(e).code } });
+      }
+      prepared[index] = render;
+    }
     let item: RecordShape;
     try {
-      item = executeOperation(engine, project, op, index, fits, allowance);
+      item = render(fits);
     } catch (e) {
-      const error = errorInfo(e);
-      item = { index, op: op.op, status: "error", error: { code: error.code } };
+      // Preserve the typed per-operation failure boundary for formatting too.
+      if (previous) return;
+      item = { index, op: op.op, status: "error", error: { code: errorInfo(e).code } };
+      prepared[index] = fixed(item);
     }
     if (!fits(item)) {
       // Prefer honest omission over returning untyped/incomplete metadata.
-      // Keep short errors where feasible; never hide an actual error as success.
       if (item.status === "error" || item.status === "not_found") {
-        const compact = { index, op: op.op, status: item.status,
+        item = { index, op: op.op, status: item.status,
           reason: item.reason ?? (item.error as RecordShape | undefined)?.code ?? "TOOL_ERROR", truncated: true };
-        if (fits(compact)) item = compact;
-        else continue;
       } else if (item.status === "not_modified") {
-        const compact = { index, op: op.op, status: "not_modified", truncated: true };
-        if (fits(compact)) item = compact;
-        else continue;
-      } else continue;
+        item = { index, op: op.op, status: "not_modified", truncated: true };
+      } else return;
+      if (!fits(item)) return;
     }
-    items.push(item);
-    omittedIndices.splice(omittedIndices.indexOf(index), 1);
+    // A larger allowance must never lose an already delivered result prefix.
+    // Avoid replacing a useful row with an equivalent/smaller clipped version.
+    if (previous) {
+      const previousCount = Array.isArray(previous.records) ? previous.records.length : 0;
+      const itemCount = Array.isArray(item.records) ? item.records.length : 0;
+      if (itemCount < previousCount) return;
+      if (item.truncated === true && itemCount === previousCount && tokens(item) <= tokens(previous)) return;
+    }
+    slots[index] = item;
   }
-  return payload(items, omittedIndices);
+
+  // First establish a fair share. Cheap items (delta hits, empty lists, etc.)
+  // automatically leave their unneeded share for later allocations.
+  for (let index = 0; index < operations.length; index++) {
+    const min = tokens({ index, op: operations[index]!.op, status: "partial", truncated: true }) + 32;
+    allocate(index, Math.max(min, Math.floor(spare() / (operations.length - index))));
+  }
+
+  const incomplete = () => operations.flatMap((_, index) =>
+    !slots[index] || slots[index]!.truncated === true ? [index] : []);
+  // Give omissions another fair opportunity before spending available tokens
+  // on longer text. Then distribute residual shares among incomplete items.
+  // Three bounded sweeps suffice: fair omission, fair expansion, greedy fill.
+  // The final fill handles indivisible records that need more than a fair
+  // share, without another query or an unbounded convergence loop.
+  const omissions = incomplete().filter(index => !slots[index]);
+  for (let i = 0; i < omissions.length; i++) allocate(omissions[i]!, Math.floor(spare() / (omissions.length - i)) + 2);
+
+  const pending = incomplete();
+  for (let i = 0; i < pending.length; i++) {
+    const index = pending[i]!;
+    allocate(index, (slots[index] ? tokens(slots[index]) : 0) + Math.floor(spare() / (pending.length - i)) + 2);
+  }
+
+  for (const index of incomplete()) {
+    if (spare() < 2) break;
+    allocate(index, (slots[index] ? tokens(slots[index]) : 0) + spare() + 2);
+  }
+
+  return currentPayload(undefined, undefined, false);
 }
 
 const knownSchema = z.object({ id: idSchema, rev: z.number().int().min(1), hash: hashSchema.optional() }).strict();

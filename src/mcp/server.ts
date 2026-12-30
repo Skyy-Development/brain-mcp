@@ -186,15 +186,23 @@ export function formatRefreshRequestBlock(items: RefreshRequestItem[]): string {
   return `[BRAIN_REFRESH_REQUEST] Refresh stale/drifted vault data:\n${lines.join("\n")}`;
 }
 
-export function buildVaultConnectInstructions(engine: VaultEngine): string {
+export function buildVaultConnectInstructions(engine: VaultEngine): string | undefined {
   syncIndexedRepoHeads(engine);
+  // Some MCP hosts duplicate initialize instructions into every tool's
+  // description. Retain a short, stable routing hint by default; clients
+  // with their own Agent Kit instructions may opt out entirely.
+  if (process.env.VAULT_CONNECT_GUIDANCE?.trim().toLowerCase() === "off") return undefined;
   const pending = collectRefreshRequests(engine.vdb.db, { limit: 4 });
   const base =
-    "AI Brain Refresh Protocol: Start with vault_brief; use vault_tools for discovery and vault_tool_help for exact arguments. Refresh stale knowledge when workspace/code state changes via vault_patch, vault_code(index_repo), or vault_verify(audit).";
+    "AI Brain Refresh Protocol: vault_context or vault_brief; vault_tools for discovery; vault_tool_help for arguments; vault_verify(report) for refresh issues.";
   if (pending.length === 0) {
-    return `${base}\nACTIVE CHECK: Start with vault_brief() and update any notes/facts that lag behind your current workspace.`;
+    return base;
   }
-  return `${base}\n${formatRefreshRequestBlock(pending)}`;
+  // The actual evidence and suggested action remain available through report
+  // and scoped reads; do not copy long, untrusted reason strings into each
+  // tool's discovery description.
+  const targets = pending.map(i => `${i.targetType}:${i.targetId.slice(0, 100)}`).join(", ");
+  return `${base}\n[BRAIN_REFRESH_REQUEST] Review ${targets} via vault_verify(report).`;
 }
 
 /**

@@ -32,7 +32,8 @@ function verificationResult(
 ) {
   return {
     structuredContent: {
-      truncated: findings.length > limit || downgraded.length > limit,
+      truncated: findings.length > limit || downgraded.length > limit ||
+        (typeof details?.resolvedCount === "number" && details.resolvedCount > limit),
       data: {
         action,
         ...details,
@@ -180,12 +181,15 @@ export function registerVerifyToolPack(ctx: ToolPackContext): void {
             autoDowngrade: Boolean(args.auto_downgrade),
           });
           const lines = [
-            `CONTRADICTIONS | found:${res.findings.length} | downgraded:${res.downgraded.length}`,
+            `CONTRADICTIONS | found:${res.findings.length} | downgraded:${res.downgraded.length} | retracted_reviews:${res.resolved.length}`,
             ...formatFindings(res.findings, limit),
+            ...res.resolved.slice(0, limit).map(r => `- [${r.provenance} retracted] ${r.targetType}:${r.targetId} ${r.issueKind} vs ${r.conflictingType}:${r.conflictingId} (historical finding #${r.findingId} retained; confidence unchanged)`),
             ...formatDowngraded(res.downgraded, limit),
           ];
           return verificationResult(lines, args.action, limit, res, {
             project: normalizeProjectSlug(args.project),
+            resolvedCount: res.resolved.length,
+            resolved: res.resolved.slice(0, limit),
           });
         }
 

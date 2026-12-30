@@ -1685,7 +1685,7 @@ export class VaultEngine {
     try {
       const latest = this.vdb.db
         .prepare(
-          `SELECT status FROM verifications
+          `SELECT status FROM unresolved_verifications
            WHERE target_type = 'note' AND target_id = ?
            ORDER BY checked_at DESC, id DESC LIMIT 1`,
         )

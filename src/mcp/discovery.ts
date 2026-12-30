@@ -119,6 +119,23 @@ function tokens(value: string): Set<string> {
     .map((token) => token.length > 4 && token.endsWith("s") ? token.slice(0, -1) : token));
 }
 
+/** High-specificity workflow phrases outweigh incidental shared words such
+ * as "read", "code", or "stale". Keep these deterministic and scoped to
+ * registered tools, not an unrestricted classifier or automatic execution. */
+const INTENT_ROUTES: ReadonlyArray<{ tool: string; phrase: RegExp; score: number }> = [
+  { tool: "vault_verify", phrase: /\b(?:contradict\w*|disprov\w*|false[ -]positive\w*|drifted (?:knowledge|notes?)|stale (?:facts?|knowledge|notes?)|evidence-backed (?:audit|verification))\b/i, score: 30 },
+  { tool: "vault_verify", phrase: /\b(?:verify|audit|check)\b.{0,50}\b(?:truth|freshness|contradictions?|drift|stale (?:facts?|notes?))\b/i, score: 24 },
+  { tool: "vault_trace", phrase: /\b(?:trace|follow|transitive|dependency path|import chain|call chain)\b.{0,55}\b(?:dependency|dependencies|imports?|importers?|code|path|chain|files?)\b/i, score: 23 },
+  { tool: "vault_impact", phrase: /\b(?:impact|affected|reverse dependenc\w*|regression tests?|which tests?|test candidates?)\b.{0,45}\b(?:files?|code|change[ds]?|imports?|tests?|dependenc\w*)\b/i, score: 26 },
+  { tool: "vault_batch", phrase: /\b(?:batch|combine|bundle|multiple|several)\b.{0,65}\b(?:reads?|lookups?|queries|search(?:es)?|tasks?|facts?|operations?)\b/i, score: 23 },
+  { tool: "vault_batch", phrase: /\b(?:search|read|facts?|tasks?)\b.{0,65}\b(?:one (?:call|request|round.?trip)|single (?:call|request))\b/i, score: 23 },
+  { tool: "vault_delta", phrase: /\b(?:changes?|updates?|changed|new|since|delta)\b.{0,45}\b(?:known revisions?|last read|previous check|since|unchanged notes?|cached revisions?)\b/i, score: 23 },
+  { tool: "vault_delta", phrase: /\b(?:since (?:my |the )?(?:last|previous)|known revisions?)\b/i, score: 17 },
+  { tool: "vault_preflight", phrase: /\b(?:preflight|before (?:editing|changing|starting)|check (?:coding|change) readiness)\b/i, score: 24 },
+  { tool: "vault_context", phrase: /\b(?:task-focused|task context|context for (?:this|my|a) task|hydrate (?:a |my |the )?task)\b/i, score: 24 },
+  { tool: "vault_handoff_brief", phrase: /\b(?:handoff (?:inbox|readiness|brief|status)|handoffs? (?:waiting|ready|assigned))\b/i, score: 24 },
+];
+
 /** Deterministic lexical intent ranking; never runs a tool, learns, or loads schemas. */
 export function routeToolCatalog(entries: readonly ToolCatalogEntry[], opts: {
   intent?: string; category?: ToolCategory;
@@ -129,11 +146,15 @@ export function routeToolCatalog(entries: readonly ToolCatalogEntry[], opts: {
   const query = tokens(intent);
   if (!query.size) return [];
   const exact = intent.toLowerCase();
+  const bonuses = new Map<string, number>();
+  for (const route of INTENT_ROUTES) if (route.phrase.test(intent)) {
+    bonuses.set(route.tool, Math.max(bonuses.get(route.tool) ?? 0, route.score));
+  }
   const ranked = scoped.map((entry, order) => {
     const nameTokens = tokens(entry.name);
     const keywordTokens = tokens(entry.keywords);
     const descriptionTokens = tokens(`${entry.purpose} ${entry.description}`);
-    let score = exact === entry.name || `vault_${exact}` === entry.name ? 100 : 0;
+    let score = exact === entry.name || `vault_${exact}` === entry.name ? 1000 : (bonuses.get(entry.name) ?? 0);
     for (const word of query) {
       if (nameTokens.has(word)) score += 6;
       if (keywordTokens.has(word)) score += 3;

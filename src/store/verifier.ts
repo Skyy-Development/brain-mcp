@@ -98,9 +98,22 @@ export interface NoteVerificationResult {
   downgraded: DowngradedItem[];
 }
 
+export interface ResolvedContradiction {
+  findingId: number;
+  targetType: VerificationTargetType;
+  targetId: string;
+  conflictingType: "note" | "fact";
+  conflictingId: string;
+  issueKind: string;
+  provenance: "heuristic" | "legacy_heuristic";
+  resolvedAt: string;
+}
+
 export interface ContradictionResult {
   findings: VerificationFinding[];
   downgraded: DowngradedItem[];
+  /** Historical review-only signals retracted by a complete pair recheck. */
+  resolved: ResolvedContradiction[];
 }
 
 export interface AuditResult {
@@ -1443,11 +1456,23 @@ function sharedWords(a: Set<string>, b: Set<string>): string[] {
   return overlap;
 }
 
+interface ContradictionScan {
+  findings: VerificationFinding[];
+  noteProjects: Map<string, string | null>;
+  factProjects: Map<string, string | null>;
+  fullyIndexedNotes: Set<string>;
+  cappedLifecycleNotes: Set<string>;
+  cappedPolarityNotes: Set<string>;
+  factsComplete: boolean;
+}
+
 function computeContradictionFindings(
   db: DatabaseSync,
   opts: { vaultRoot?: string; project?: string; nowIso: string },
-): VerificationFinding[] {
+): ContradictionScan {
   const findings: VerificationFinding[] = [];
+  const cappedLifecycleNotes = new Set<string>();
+  const cappedPolarityNotes = new Set<string>();
   const seenKey = new Set<string>();
   const normProject = normalizeProjectSlug(opts.project);
   const noteCache = new Map<string, NoteRecord | null>();
@@ -1614,16 +1639,20 @@ function computeContradictionFindings(
       // note-vs-active-fact check remains separate below.
       const titlePassages = claimPassagesForText(note.title, "title");
       const current = [...titlePassages, ...getNoteClaimPassages(db, note)];
-      const passages = [...titlePassages, ...claimPassagesForText(note.tldr, "tldr")]
+      const allPolarity = [...titlePassages, ...claimPassagesForText(note.tldr, "tldr")]
         .map((passage) => ({ passage, assertions: booleanAssertions(passage.text, project) }))
-        .filter((p) => p.assertions.length > 0).slice(0, 32);
-      const lifecycle = current
+        .filter((p) => p.assertions.length > 0);
+      const allLifecycle = current
         .map((passage) => ({
           passage,
           claims: extractLifecycleClaims(passage.text),
           words: lifecycleSubjectWords(passage.text, project),
         }))
-        .filter((p) => p.claims.size > 0).slice(0, 32);
+        .filter((p) => p.claims.size > 0);
+      if (allPolarity.length > 32) cappedPolarityNotes.add(note.id);
+      if (allLifecycle.length > 32) cappedLifecycleNotes.add(note.id);
+      const passages = allPolarity.slice(0, 32);
+      const lifecycle = allLifecycle.slice(0, 32);
       if (!passages.length && !lifecycle.length) return [];
       const lifecycleWords = new Set(lifecycle.flatMap((p) => [...p.words]));
       return [{ note, titleWords: subjectWords(note.title, project), passages, lifecycle, lifecycleWords }];
@@ -1704,7 +1733,18 @@ function computeContradictionFindings(
     });
   }
 
-  return findings;
+  const indexedIds = new Set((db.prepare("SELECT note_id FROM notes_fts").all() as unknown as Array<{ note_id: string }>).map(r => r.note_id));
+  return {
+    findings,
+    noteProjects: new Map(notes.map(n => [n.id, normalizeProjectSlug(n.project)])),
+    factProjects: new Map(rawFacts.map(f => [f.id, normalizeProjectSlug(f.project)])),
+    fullyIndexedNotes: new Set(notes.filter(n => indexedIds.has(n.id)).map(n => n.id)),
+    cappedLifecycleNotes,
+    cappedPolarityNotes,
+    // listFacts is capped at 500. Equality is conservatively incomplete:
+    // there could be additional active facts hidden behind that boundary.
+    factsComplete: rawFacts.length < 500,
+  };
 }
 
 function recordFindingsInTx(db: DatabaseSync, findings: VerificationFinding[]): void {
@@ -1950,30 +1990,131 @@ export function verifyNote(
   };
 }
 
+interface ContradictionPair {
+  targetType: "note" | "fact";
+  targetId: string;
+  issueKind: string;
+  conflictingType: "note" | "fact";
+  conflictingId: string;
+}
+
+function pairFromFinding(finding: VerificationFinding): ContradictionPair | null {
+  const e = finding.evidence;
+  if ((finding.targetType !== "note" && finding.targetType !== "fact") ||
+      !e || e.target.kind !== finding.targetType || e.target.id !== finding.targetId ||
+      (e.conflicting.kind !== "note" && e.conflicting.kind !== "fact")) return null;
+  return {
+    targetType: finding.targetType,
+    targetId: finding.targetId,
+    issueKind: finding.issueKind,
+    conflictingType: e.conflicting.kind,
+    conflictingId: e.conflicting.id,
+  };
+}
+
+function legacyHeuristicPair(row: RawVerificationRow): ContradictionPair | null {
+  // Pre-evidence detector records have known review-only issue kinds and a
+  // precise counterparty ID in their detail. Never guess at missing/malformed
+  // provenance, ambiguous legacy numeric conflicts or protected disputed rows.
+  if (row.evidence_json !== null || row.confidence !== 0.3 ||
+      !["polarity_conflict", "lifecycle_conflict", "summary_fact_conflict"].includes(row.issue_kind) ||
+      (row.target_type !== "note" && row.target_type !== "fact")) return null;
+  const matches = [...row.detail.matchAll(/\b(?:with|vs\.?|contradicts)\s+(?:(?:active|authoritative)\s+)?(fact|note)\s+\[([^\]\r\n]+)\]/gi)];
+  if (matches.length !== 1) return null;
+  const match = matches[0]!;
+  return {
+    targetType: row.target_type,
+    targetId: row.target_id,
+    issueKind: row.issue_kind,
+    conflictingType: match[1]!.toLowerCase() as "fact" | "note",
+    conflictingId: match[2]!,
+  };
+}
+
+function pairKey(pair: ContradictionPair): string {
+  return JSON.stringify([pair.targetType, pair.targetId, pair.issueKind, pair.conflictingType, pair.conflictingId]);
+}
+
+function pairFullyRechecked(scan: ContradictionScan, pair: ContradictionPair): boolean {
+  const projects = (kind: "note" | "fact") => kind === "note" ? scan.noteProjects : scan.factProjects;
+  const own = projects(pair.targetType);
+  const other = projects(pair.conflictingType);
+  if (!own.has(pair.targetId) || !other.has(pair.conflictingId) ||
+      own.get(pair.targetId) !== other.get(pair.conflictingId)) return false;
+  if (pair.targetType === pair.conflictingType && pair.targetId === pair.conflictingId) return false;
+
+  const hasFact = pair.targetType === "fact" || pair.conflictingType === "fact";
+  if (hasFact && !scan.factsComplete) return false;
+  if (pair.targetType === "fact" && pair.conflictingType === "fact") {
+    return ["numeric_conflict", "lifecycle_conflict", "polarity_conflict"].includes(pair.issueKind);
+  }
+  if (pair.targetType === "note" && pair.conflictingType === "fact") {
+    return scan.fullyIndexedNotes.has(pair.targetId) &&
+      ["summary_fact_conflict", "numeric_conflict", "polarity_conflict"].includes(pair.issueKind);
+  }
+  if (pair.targetType === "note" && pair.conflictingType === "note") {
+    if (pair.issueKind === "lifecycle_conflict") {
+      return scan.fullyIndexedNotes.has(pair.targetId) && scan.fullyIndexedNotes.has(pair.conflictingId) &&
+        !scan.cappedLifecycleNotes.has(pair.targetId) && !scan.cappedLifecycleNotes.has(pair.conflictingId);
+    }
+    if (pair.issueKind === "polarity_conflict") {
+      return !scan.cappedPolarityNotes.has(pair.targetId) && !scan.cappedPolarityNotes.has(pair.conflictingId);
+    }
+  }
+  return false;
+}
+
+function resolveObsoleteHeuristicsInTx(db: DatabaseSync, scan: ContradictionScan, nowIso: string): ResolvedContradiction[] {
+  const currentPairs = new Set(scan.findings.flatMap(f => {
+    const pair = pairFromFinding(f);
+    return pair ? [pairKey(pair)] : [];
+  }));
+  const rows = db.prepare(`SELECT * FROM unresolved_verifications
+    WHERE status = 'contradicted' AND target_type IN ('note','fact') AND
+      issue_kind IN ('lifecycle_conflict','polarity_conflict','summary_fact_conflict','numeric_conflict')
+    ORDER BY id`).iterate() as Iterable<unknown>;
+  const resolved: ResolvedContradiction[] = [];
+  for (const raw of rows) {
+    const row = raw as RawVerificationRow;
+    const finding = mapVerificationRow(row);
+    const pair = finding.evidence?.strength === "heuristic" ? pairFromFinding(finding) :
+      legacyHeuristicPair(row);
+    if (!pair || !pairFullyRechecked(scan, pair) || currentPairs.has(pairKey(pair))) continue;
+    resolved.push({ findingId: row.id, ...pair, provenance: finding.evidence ? "heuristic" : "legacy_heuristic", resolvedAt: nowIso });
+  }
+
+  const insert = db.prepare(`INSERT INTO verification_resolutions(finding_id, resolved_at, detector, reason)
+    VALUES (?, ?, 'contradiction_detector', 'Review-only pair no longer reported after complete scoped re-evaluation')`);
+  for (const r of resolved) insert.run(r.findingId, r.resolvedAt);
+  return resolved;
+}
+
 export function detectContradictions(
   vdb: VaultDatabase,
   opts?: { vaultRoot?: string; project?: string; record?: boolean; autoDowngrade?: boolean },
 ): ContradictionResult {
-  const nowIso = new Date().toISOString();
-  const findings = computeContradictionFindings(vdb.db, {
-    vaultRoot: opts?.vaultRoot,
-    project: opts?.project,
-    nowIso,
-  });
-
-  let downgraded: DowngradedItem[] = [];
-  if (findings.length > 0 && (opts?.record !== false || opts?.autoDowngrade)) {
-    vdb.withTransaction(() => {
-      if (opts?.record !== false) {
-        recordFindingsInTx(vdb.db, findings);
-      }
-      if (opts?.autoDowngrade) {
-        downgraded = downgradeFindingsInTx(vdb.db, findings, nowIso);
-      }
+  const run = (): ContradictionResult => {
+    const nowIso = new Date().toISOString();
+    const scan = computeContradictionFindings(vdb.db, {
+      vaultRoot: opts?.vaultRoot,
+      project: opts?.project,
+      nowIso,
     });
-  }
-
-  return { findings, downgraded };
+    const { findings } = scan;
+    let resolved: ResolvedContradiction[] = [];
+    let downgraded: DowngradedItem[] = [];
+    if (opts?.record !== false) {
+      resolved = resolveObsoleteHeuristicsInTx(vdb.db, scan, nowIso);
+      if (findings.length) recordFindingsInTx(vdb.db, findings);
+    }
+    if (opts?.autoDowngrade && findings.length) {
+      downgraded = downgradeFindingsInTx(vdb.db, findings, nowIso);
+    }
+    return { findings, downgraded, resolved };
+  };
+  // Reconciliation and the scan must see exactly the same DB snapshot. No
+  // separate transaction can change a counterparty before a finding is retired.
+  return opts?.record !== false || opts?.autoDowngrade ? vdb.withTransaction(run) : run();
 }
 
 interface ScopedVerificationRow extends RawVerificationRow {
@@ -2091,7 +2232,7 @@ export function downgradeStaleKnowledge(
         `WITH latest AS (
            SELECT id, target_type, target_id, status, confidence, issue_kind, detail, evidence_path, checked_at, evidence_json,
                   ROW_NUMBER() OVER (PARTITION BY target_type, target_id ORDER BY checked_at DESC, id DESC) AS rn
-           FROM verifications
+           FROM unresolved_verifications
          )
          SELECT l.id, l.target_type, l.target_id, l.status, l.confidence, l.issue_kind, l.detail, l.evidence_path, l.checked_at, l.evidence_json,
                 n.id AS note_id, n.project AS note_project,
@@ -2189,7 +2330,7 @@ export function auditVaultKnowledge(
       vaultRoot: opts?.vaultRoot,
       project: normProject ?? undefined,
       nowIso,
-    }),
+    }).findings,
   );
 
   const worstStatusByTarget = new Map<string, VerificationStatus>();
@@ -2378,7 +2519,7 @@ export function collectRefreshRequests(
     WITH latest AS (
       SELECT id, target_type, target_id, status, confidence, issue_kind, detail, evidence_path, checked_at, evidence_json,
              ROW_NUMBER() OVER (PARTITION BY target_type, target_id ORDER BY checked_at DESC, id DESC) AS rn
-      FROM verifications
+      FROM unresolved_verifications
     )
     SELECT l.id, l.target_type, l.target_id, l.status, l.confidence, l.issue_kind, l.detail, l.evidence_path, l.checked_at, l.evidence_json,
            n.id AS note_id, n.project AS note_project,
@@ -2524,7 +2665,7 @@ export function collectRefreshRequests(
       WITH latest_ver AS (
         SELECT target_id, status, checked_at,
                ROW_NUMBER() OVER (PARTITION BY target_id ORDER BY checked_at DESC, id DESC) AS rn
-        FROM verifications
+        FROM unresolved_verifications
         WHERE target_type = 'note'
       )
       SELECT n.id, n.project, n.title, n.updated_at
@@ -2576,7 +2717,7 @@ export function getVerificationSummary(
       `WITH latest AS (
          SELECT id, target_type, target_id, status, confidence, issue_kind, detail, evidence_path, checked_at, evidence_json,
                 ROW_NUMBER() OVER (PARTITION BY target_type, target_id ORDER BY checked_at DESC, id DESC) AS rn
-         FROM verifications
+         FROM unresolved_verifications
        )
        SELECT l.id, l.target_type, l.target_id, l.status, l.confidence, l.issue_kind, l.detail, l.evidence_path, l.checked_at, l.evidence_json,
               n.id AS note_id, n.project AS note_project, n.is_archived AS note_archived, n.status AS note_status,

@@ -9,7 +9,15 @@ import { parseGitHubRepo } from "./github.js";
 import { getNoteByIdOrPath, normalizeProjectSlug, searchVaultNotes } from "./search.js";
 import { recordTelemetry } from "./telemetry.js";
 
-const STOPWORDS = new Set("a an and are as at be by can could do for from get give how i in into is it its me my of on or our please should so that the their them this to up use we what when where which who with would you your".split(" "));
+const STOPWORDS = new Set("a an and are as at be by can could do for from get give how i in into is it its me my of on or our please should so that the their them this to up use we what when where which who with would you your understand explain find show check inspect review compare latest current recent now status details requirements requirement improve optimize fix implement add changes change about previous prior old older historical history before after former formerly".split(" "));
+// Modifier words are useful for distinguishing two topical records, never for
+// deciding that a regression called "full" concerns a Full inference mode.
+const GENERIC_QUALIFIERS = new Set("full release releases released releasing update updates upgrade upgrades fixed general new standard normal".split(" "));
+const BROAD_TOPICS = new Set("audio model models code engine pipeline system project rendering render performance feature features".split(" "));
+const HISTORICAL = /\b(?:historical|history|previous|old(?:er)?|prior|archived|superseded|formerly|outdated|pre[- ](?:push|release|deployment))\b/i;
+const HISTORY_REQUEST = /\b(?:history|historical|(?:previous|prior|old(?:er)?)\s+(?:versions?|attempts?|behaviou?r|implementations?|commits?|releases?|benchmarks?|timing|guidance|evidence)|pre[- ](?:push|release|deployment))\b|\b(?:show|compare|describe|explain|review|what|how|trace)\b[^.!?\n]{0,80}\b(?:before|previously|formerly)\b/i;
+const TOKEN_PATTERN = /v?\d+(?:\.\d+)+|[\p{L}\p{N}]+/gu;
+const syncAliases = new Set("sync synchronization synchronisation synchronize synchronise synchronized synchronised syncing synchronizing synchronising".split(" "));
 const MAX_SLICE_BYTES = 256 * 1024;
 const EXACT_SHA = /^[a-f0-9]{40}$/i;
 const FTS_SAFETY_CAP = 16;
@@ -36,14 +44,56 @@ export interface IdentityOptions {
   budgetTokens: number;
 }
 
-function termsFor(task: string): string[] {
-  const terms = task.toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? [];
-  return [...new Set(terms.filter(t => t.length >= 2 && !STOPWORDS.has(t)))].slice(0, FTS_SAFETY_CAP);
+interface TaskTerms {
+  primary: string[];
+  modifiers: string[];
+  retrieval: string[];
+  history: boolean;
+  requestedShas: string[];
+}
+
+function wordsFor(text: string): string[] {
+  return text.toLowerCase().match(TOKEN_PATTERN) ?? [];
+}
+
+function concept(word: string): string {
+  return syncAliases.has(word) ? "sync" : word;
+}
+
+function termsFor(task: string): TaskTerms {
+  const raw = [...new Set(wordsFor(task).filter(t => t.length >= 2 && !STOPWORDS.has(t)))];
+  const strong = raw.filter(t => !GENERIC_QUALIFIERS.has(t) && !BROAD_TOPICS.has(t) && !/^v?\d/.test(t));
+  const broad = raw.filter(t => BROAD_TOPICS.has(t) || /^v?\d/.test(t));
+  const anchors = (strong.length ? strong : broad).slice(0, FTS_SAFETY_CAP);
+  const primary = [...new Set(anchors.map(concept))];
+  const modifiers = raw.filter(t => !primary.includes(concept(t))).slice(0, FTS_SAFETY_CAP).map(concept);
+  // Search for topical anchors, not isolated modifiers; include conventional
+  // spellings so a query for synchronization can find a note titled Sync.
+  const retrieval = [...new Set((anchors.length ? anchors : raw.slice(0, FTS_SAFETY_CAP)).flatMap(t => concept(t) === "sync" ? [t, "sync", "synchronization"] : [t]))].slice(0, FTS_SAFETY_CAP);
+  return { primary, modifiers, retrieval, history: HISTORY_REQUEST.test(task), requestedShas: raw.filter(t => EXACT_SHA.test(t)) };
 }
 
 function matchCount(text: string, terms: string[]): number {
-  const words = new Set(text.toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? []);
+  if (!terms.length) return 0;
+  const words = new Set(wordsFor(text).map(concept));
   return terms.filter(t => words.has(t)).length;
+}
+
+function evidenceSignal(text: string, terms: TaskTerms): { topical: boolean; score: number } {
+  const words = new Set(wordsFor(text).map(concept));
+  const primary = terms.primary.filter(t => words.has(t)).length;
+  // In a multi-topic request, one generic-looking shared token is at most
+  // supporting context. Modifiers only affect ranking among actual matches.
+  return { topical: primary > 0 && primary >= Math.min(terms.primary.length, 2),
+    score: primary ? 10 * primary + Math.min(3, terms.modifiers.filter(t => words.has(t)).length) : 0 };
+}
+
+function substantivelyMatches(text: string, terms: TaskTerms): boolean {
+  return evidenceSignal(text, terms).topical;
+}
+
+function matchScore(text: string, terms: TaskTerms): number {
+  return evidenceSignal(text, terms).score;
 }
 
 function compact(value: string, cap: number): string {
@@ -143,32 +193,57 @@ interface ContextFact {
   updatedAt: string;
 }
 
-function factSummary(f: ContextFact, terms: string[]): Json {
-  return { id: f.id, entity: compact(f.entity, 20), fact: compact(f.fact, 70), stage: f.stage,
+interface RankedFact { record: ContextFact; score: number; relevant: boolean; commitRank: number }
+
+function factSummary(ranked: RankedFact, terms: TaskTerms): Json {
+  const f = ranked.record;
+  const entity = compact(f.entity, 20);
+  const fact = compact(f.fact, 70);
+  return { id: f.id, entity, fact, stage: f.stage,
     ...(f.sourceNote ? { sourceNote: f.sourceNote } : {}),
     ...(f.commitSha && EXACT_SHA.test(f.commitSha) ? { commitSha: f.commitSha.toLowerCase() } :
       f.commitSha ? { recordedRef: compact(f.commitSha, 16), commitUnresolved: true } : {}),
     ...(f.confidence !== 1 ? { confidence: f.confidence } : {}),
-    ...(matchCount(`${f.entity} ${f.fact}`, terms) ? { relevant: true } : {}),
+    ...(ranked.relevant && (substantivelyMatches(`${entity} ${fact}`, terms) || (f.commitSha && terms.requestedShas.includes(f.commitSha.toLowerCase()))) ? { relevant: true } : {}),
   };
 }
 
-function scopedFacts(db: DatabaseSync, project: string, terms: string[], cap: number): { items: ContextFact[]; hasMore: boolean } {
+function scopedFacts(db: DatabaseSync, project: string, terms: TaskTerms, cap: number, checkpoint: Json | null): { items: RankedFact[]; hasMore: boolean } {
   if (cap === 0) return { items: [], hasMore: false };
-  // Project/status/provenance filtering comes before the cap. A swarm with
-  // thousands of global or stale facts cannot bury the selected project.
+  // Filter scope/provenance first, then rank all scoped active facts, keeping
+  // only the top K in memory. A recent flood of unrelated "full" regression
+  // facts cannot displace an older exact GPU timing fact before ranking.
   const base = `SELECT f.id,f.entity,f.fact,f.source_note AS sourceNote,f.commit_sha AS commitSha,
       f.stage,f.confidence,f.updated_at AS updatedAt
     FROM facts f WHERE f.project=? AND f.valid_until IS NULL AND
       (f.source_note IS NULL OR EXISTS (SELECT 1 FROM notes n WHERE n.id=f.source_note AND n.project=f.project
         AND n.status IN ('active','evergreen') AND n.is_archived=0 AND (n.expires_at IS NULL OR n.expires_at>?)))`;
   const now = new Date().toISOString();
-  const recent = db.prepare(`${base} ORDER BY f.updated_at DESC, f.rowid DESC LIMIT 33`).all(project, now) as unknown as ContextFact[];
-  const topical = terms.length ? db.prepare(`${base} AND (${terms.map(() => "LOWER(f.entity || ' ' || f.fact) LIKE ?").join(" OR ")})
-    ORDER BY f.updated_at DESC, f.rowid DESC LIMIT 33`).all(project, now, ...terms.map(t => `%${t}%`)) as unknown as ContextFact[] : [];
-  const merged = [...new Map([...topical, ...recent].map(f => [f.id, f])).values()];
-  merged.sort((a, b) => matchCount(`${b.entity} ${b.fact}`, terms) - matchCount(`${a.entity} ${a.fact}`, terms) || b.updatedAt.localeCompare(a.updatedAt) || a.id.localeCompare(b.id));
-  return { items: merged.slice(0, cap), hasMore: merged.length > cap || recent.length === 33 || topical.length === 33 };
+  const sha = typeof checkpoint?.commitSha === "string" ? checkpoint.commitSha : null;
+  const top: RankedFact[] = [];
+  let count = 0;
+  const compare = (a: RankedFact, b: RankedFact) =>
+    Number(b.commitRank === 3) - Number(a.commitRank === 3) || Number(b.relevant) - Number(a.relevant) ||
+    (b.score + b.commitRank * 3) - (a.score + a.commitRank * 3) ||
+    b.record.updatedAt.localeCompare(a.record.updatedAt) || a.record.id.localeCompare(b.record.id);
+  for (const f of db.prepare(base).iterate(project, now) as Iterable<ContextFact>) {
+    count++;
+    const commit = f.commitSha && EXACT_SHA.test(f.commitSha) ? f.commitSha.toLowerCase() : null;
+    const requested = !!commit && terms.requestedShas.includes(commit);
+    const signal = evidenceSignal(`${f.entity} ${f.fact}`, terms);
+    const score = signal.score + matchCount(f.entity, terms.primary) * 2;
+    const relevant = signal.topical || requested;
+    // Commit specificity only boosts records already related to the task.
+    // A different commit is not necessarily older, so keep its exact SHA
+    // (not a guessed label) and permit it in explicitly historical searches.
+    const commitRank = relevant ? (requested ? 3 : !terms.history && sha && commit === sha ? 2 : 0) : 0;
+    const item = { record: f, score, relevant, commitRank };
+    const at = top.findIndex(existing => compare(item, existing) < 0);
+    if (at >= 0) top.splice(at, 0, item);
+    else if (top.length < cap) top.push(item);
+    if (top.length > cap) top.pop();
+  }
+  return { items: top, hasMore: count > cap };
 }
 
 function noteIdentity(n: NoteRecord): Json {
@@ -178,8 +253,11 @@ function noteIdentity(n: NoteRecord): Json {
 /** A section slice is only emitted when the on-disk bytes parse to the same
  * note/revision/content hash as the selected index row. A stale watcher/index
  * can still return a revision-labelled FTS snippet, never mixed file evidence. */
-function relevantSlice(engine: VaultEngine, n: NoteRecord, terms: string[]): Json | null {
-  if (!terms.length || n.charCount > MAX_SLICE_BYTES) return null;
+function relevantSlice(engine: VaultEngine, n: NoteRecord, terms: TaskTerms): Json | null {
+  if (!terms.primary.length && terms.history && terms.modifiers.length) {
+    terms = { ...terms, primary: terms.modifiers, modifiers: [] };
+  }
+  if (!terms.primary.length || n.charCount > MAX_SLICE_BYTES) return null;
   try {
     const p = assertInsideVault(engine.config.vaultRoot, n.path);
     const fd = fs.openSync(p, "r");
@@ -199,22 +277,26 @@ function relevantSlice(engine: VaultEngine, n: NoteRecord, terms: string[]): Jso
     } finally { fs.closeSync(fd); }
     const parsed = parseMarkdownNote(n.path, raw);
     if (parsed.frontmatter.id !== n.id || parsed.frontmatter.rev !== n.rev || parsed.contentHash !== n.contentHash) return null;
-    const selected = parsed.sections.map(s => ({ s,
-      score: matchCount(s.headingPath, terms) * 4 + matchCount(s.body, terms),
-    })).filter(r => r.score > 0).sort((a, b) => b.score - a.score || a.s.ordinal - b.s.ordinal)[0]?.s;
+    const selected = parsed.sections.map(s => ({ s, historical: HISTORICAL.test(s.headingPath),
+      topical: substantivelyMatches(`${s.headingPath} ${s.body}`, terms),
+      score: matchScore(s.headingPath, terms) * 4 + matchScore(s.body, terms),
+    })).filter(r => r.score > 0).sort((a, b) =>
+      Number(b.topical) - Number(a.topical) ||
+      (terms.history ? Number(b.historical) - Number(a.historical) : Number(a.historical) - Number(b.historical)) ||
+      b.score - a.score || a.s.ordinal - b.s.ordinal)[0]?.s;
     if (!selected) return null;
     // Bound a window around the best matching line rather than always sending the section prefix.
     const lines = selected.body.split("\n");
     let bestIndex = 0, bestScore = -1;
     for (let i = 0; i < lines.length; i++) {
-      const score = matchCount(lines[i]!, terms);
+      const score = matchScore(lines[i]!, terms);
       if (score > bestScore) { bestScore = score; bestIndex = i; }
     }
     const from = Math.max(0, bestIndex - 1);
     const to = Math.min(lines.length, from + 5);
     const text = lines.slice(from, to).join("\n");
     const bounded = truncateToTokenBudget(text, 100);
-    return { heading: compact(selected.headingPath, 30), lines: [selected.startLine + from, selected.startLine + to - 1], text: bounded.text, ...(bounded.truncated || from > 0 || to < lines.length ? { truncated: true } : {}) };
+    return { heading: compact(selected.headingPath, 30), ...(HISTORICAL.test(selected.headingPath) ? { historical: true } : {}), lines: [selected.startLine + from, selected.startLine + to - 1], text: bounded.text, ...(bounded.truncated || from > 0 || to < lines.length ? { truncated: true } : {}) };
   } catch { return null; }
 }
 
@@ -278,10 +360,15 @@ export function buildTaskContext(engine: VaultEngine, opts: TaskContextOptions):
     (is_archived!=0 OR status NOT IN (${opts.includeDrafts ? "'active','evergreen','draft'" : "'active','evergreen'"}) OR (expires_at IS NOT NULL AND expires_at<=?))`)
     .all(project, now) as Array<{ id: string }>).map(r => r.id);
   if (latest) excluded.push(latest.id);
-  const ranked = terms.length ? searchVaultNotes(db, { project, query: terms.join(" "), mode: "fts", excludeIds: excluded, limit: noteCap + 1 }) : { hits: [], totalMatched: 0 };
-  const matches = ranked.hits.filter(h => activeNote(h.note, project, opts.includeDrafts === true));
+  const ranked = terms.retrieval.length ? searchVaultNotes(db, { project, query: terms.retrieval.join(" "), mode: "fts", excludeIds: excluded, limit: Math.max(noteCap + 1, 16) }) : { hits: [], totalMatched: 0 };
+  const matches = ranked.hits.filter(h => activeNote(h.note, project, opts.includeDrafts === true)).map(hit => ({ hit,
+    historical: HISTORICAL.test(hit.note.title),
+    ...evidenceSignal(`${hit.note.title} ${hit.note.tldr} ${hit.snippet}`, terms),
+  })).sort((a, b) => Number(b.topical) - Number(a.topical) ||
+    (terms.history ? Number(b.historical) - Number(a.historical) : Number(a.historical) - Number(b.historical)) ||
+    b.score - a.score || b.hit.score - a.hit.score || b.hit.note.updatedAt.localeCompare(a.hit.note.updatedAt) || a.hit.note.id.localeCompare(b.hit.note.id)).map(r => r.hit);
   const selected = matches.slice(0, noteCap);
-  const facts = scopedFacts(db, project, terms, factCap);
+  const facts = scopedFacts(db, project, terms, factCap, checkpoint);
   const payload: Json = { status: "ok", project, truncated: false, stopReason: "complete",
     checkpoint, notes: [], facts: [], taskMatches: ranked.totalMatched,
     omitted: { notes: selected.length, facts: facts.items.length, slices: 0, code: 0 },
@@ -306,56 +393,75 @@ export function buildTaskContext(engine: VaultEngine, opts: TaskContextOptions):
     }
     return payload;
   }
-  // Prioritize one ranked note then one relevant fact, interleaving evidence.
-  // Rejected records are counted explicitly; a later short one may still fit.
-  for (let i = 0; i < Math.max(selected.length, facts.items.length); i++) {
-    const hit = selected[i];
-    if (hit) {
-      const item: Json = { ...noteIdentity(hit.note), tldr: compact(hit.note.tldr, 45) };
-      const add = (value: Json) => {
-        notes.push(value); omissions.notes--;
-        if (fits(payload, "vault_context", budget)) return true;
-        notes.pop(); omissions.notes++; return false;
-      };
-      if (!add(item)) {
-        if (!add(noteIdentity(hit.note))) budgetHit = true;
-        else budgetHit = true;
-      }
-    }
-    const fact = facts.items[i];
-    if (fact) {
-      factItems.push(factSummary(fact, terms)); omissions.facts--;
-      if (!fits(payload, "vault_context", budget)) { factItems.pop(); omissions.facts++; budgetHit = true; }
-    }
-  }
+  // Explicit symbols are a direct request, not optional generic context.
+  // Keep the checkpoint first; then reserve whole exact references ahead of
+  // background facts and excerpts, dropping unresolved names before refs.
   const pointers = cachedCodePointers(db, checkpoint, opts.repoRoot, opts.symbols);
+  const symbolCount = new Set(opts.symbols ?? []).size;
   if (pointers) {
     payload.code = pointers;
-    if (!fits(payload, "vault_context", budget)) {
-      const refs = Array.isArray(pointers.items) ? pointers.items : [];
-      while (refs.length && !fits(payload, "vault_context", budget)) { refs.pop(); omissions.code++; budgetHit = true; }
-      if (!fits(payload, "vault_context", budget)) { delete payload.code; budgetHit = true; omissions.code += (opts.symbols?.length ?? 0) - omissions.code; }
+    const refs = Array.isArray(pointers.items) ? pointers.items : [];
+    const unresolved = Array.isArray(pointers.unresolved) ? pointers.unresolved : [];
+    while (unresolved.length && !fits(payload, "vault_context", budget)) {
+      unresolved.pop(); omissions.code++; budgetHit = true;
     }
+    if (!unresolved.length) delete pointers.unresolved;
+    while (refs.length && !fits(payload, "vault_context", budget)) { refs.pop(); omissions.code++; budgetHit = true; }
+    if (!fits(payload, "vault_context", budget)) { delete payload.code; budgetHit = true; omissions.code = symbolCount; }
   }
-  // Expand ranked evidence only after fitting checkpoint + note/fact identities.
+  const addFact = (fact: RankedFact) => {
+    factItems.push(factSummary(fact, terms)); omissions.facts--;
+    if (!fits(payload, "vault_context", budget)) { factItems.pop(); omissions.facts++; budgetHit = true; }
+  };
+  const verifiedSliceNotes = new Set<string>();
+  const addNote = (hit: typeof selected[number], i: number) => {
+    const item: Json = { ...noteIdentity(hit.note), tldr: compact(hit.note.tldr, 45) };
+    const add = (value: Json) => {
+      notes.push(value); omissions.notes--;
+      if (fits(payload, "vault_context", budget)) return true;
+      notes.pop(); omissions.notes++; return false;
+    };
+    if (!add(item)) {
+      budgetHit = true;
+      if (!add(noteIdentity(hit.note))) return;
+    }
+    // Prefer a revision-verified, current, on-topic section over a possibly
+    // historical FTS excerpt. Reserve at most two such slices as before.
+    const fitted = notes[notes.length - 1]!;
+    if (opts.includeSlices !== false && i < 2) {
+      const slice = relevantSlice(engine, hit.note, terms);
+      if (slice) {
+        verifiedSliceNotes.add(hit.note.id);
+        fitted.slice = slice;
+        if (!fits(payload, "vault_context", budget)) { delete fitted.slice; omissions.slices++; budgetHit = true; }
+      }
+    }
+  };
+  const relevantFacts = facts.items.filter(f => f.relevant);
+  // Interleave requested facts and notes, with checkpoint-commit facts first.
+  // Unrelated general facts can fill spare capacity but cannot crowd out a
+  // relevant verified section or explicitly requested code pointer.
+  for (let i = 0; i < Math.max(selected.length, relevantFacts.length); i++) {
+    const fact = relevantFacts[i];
+    if (fact) addFact(fact);
+    const hit = selected[i];
+    if (hit) addNote(hit, i);
+  }
   for (const item of notes) {
     const hit = selected.find(h => h.note.id === item.id)!;
-    const more: Json = { title: compact(hit.note.title, 30), excerpt: compact(hit.snippet, 55) };
-    if (more.excerpt === item.tldr) delete more.excerpt;
-    for (const [key, val] of Object.entries(more)) {
-      item[key] = val;
-      if (!fits(payload, "vault_context", budget)) { delete item[key]; budgetHit = true; }
+    item.title = compact(hit.note.title, 30);
+    if (!fits(payload, "vault_context", budget)) { delete item.title; budgetHit = true; }
+    // FTS fallback is revision-labelled but cannot be classified as current
+    // section evidence. Never supplement a verified slice (including one
+    // omitted for budget) with a different possibly historical FTS excerpt.
+    const excerpt = compact(hit.snippet, 55);
+    if (!verifiedSliceNotes.has(hit.note.id) && excerpt && excerpt !== item.tldr) {
+      item.excerpt = excerpt;
+      item.excerptSource = "indexed_fts_unclassified";
+      if (!fits(payload, "vault_context", budget)) { delete item.excerpt; delete item.excerptSource; budgetHit = true; }
     }
   }
-  if (opts.includeSlices !== false) {
-    for (const item of notes.slice(0, 2)) {
-      const hit = selected.find(h => h.note.id === item.id)!;
-      const slice = relevantSlice(engine, hit.note, terms);
-      if (!slice) continue;
-      item.slice = slice;
-      if (!fits(payload, "vault_context", budget)) { delete item.slice; omissions.slices++; budgetHit = true; }
-    }
-  }
+  for (const fact of facts.items) if (!fact.relevant) addFact(fact);
   payload.truncated = budgetHit || limitHit;
   payload.stopReason = budgetHit ? "token_budget_exhausted" : limitHit ? "limit_reached" : "complete";
   if (!checkpoint && notes.length === 0 && factItems.length === 0) {
@@ -371,12 +477,12 @@ export function buildTaskContext(engine: VaultEngine, opts: TaskContextOptions):
     delete payload.moreFacts;
     while (notes.length && !fits(payload, "vault_context", budget)) { notes.pop(); omissions.notes++; }
     while (factItems.length && !fits(payload, "vault_context", budget)) { factItems.pop(); omissions.facts++; }
-    if (!fits(payload, "vault_context", budget) && payload.code) { delete payload.code; omissions.code = opts.symbols?.length ?? 0; }
+    if (!fits(payload, "vault_context", budget) && payload.code) { delete payload.code; omissions.code = symbolCount; }
     payload.truncated = true;
     payload.stopReason = "token_budget_exhausted";
   }
   const estimated = estimateTokens(JSON.stringify({ ...payload, provenance: { tool: "vault_context" }, tokensServed: budget, budget: { requestedTokens: budget, servedTokens: budget, remainingTokens: budget } }));
-  const baseline = (latest?.tokenCount ?? 0) + selected.reduce((n, hit) => n + hit.note.tokenCount, 0) + estimateTokens(JSON.stringify(facts.items));
+  const baseline = (latest?.tokenCount ?? 0) + selected.reduce((n, hit) => n + hit.note.tokenCount, 0) + estimateTokens(JSON.stringify(facts.items.map(f => f.record)));
   recordTelemetry(db, { tool: "vault_context", tokensServed: estimated, baselineTokens: Math.max(estimated, baseline), latencyMs: performance.now() - started });
   return payload;
 }

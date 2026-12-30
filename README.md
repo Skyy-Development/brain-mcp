@@ -97,6 +97,8 @@ For `format=json`, the token budget estimates one serialized result envelope inc
 
 For clients verified to consume `structuredContent`, opt in to `VAULT_JSON_WIRE_MODE=compact` for JSON-mode calls. This preserves the complete structured result while replacing the duplicated JSON text block with a short marker. The default retains legacy text compatibility. A local fixture reduced the wire response from 3,074 to 1,575 bytes (48.8%); this is payload size, not actual model-billing savings.
 
+Some MCP connectors repeat initialize instructions for every advertised tool. The default guidance is concise and points to `vault_verify` for full refresh evidence. Clients with separate Agent Kit instructions may set `VAULT_CONNECT_GUIDANCE=off` to omit the duplicated initialize guidance; regular tool results and explicit verification reports still work.
+
 The workbench can attach PNG, JPEG, GIF, WebP, and AVIF references to a project or note, optionally pinned to a GitHub commit. Media storage and inline MCP content have separate size limits (HTTP request limits also apply). For historical source inspection, always pass an explicit commit SHA and inspect the returned provenance; a partial result is not proof that a file or symbol is absent.
 
 Do not delete `.vault/index.db` to rebuild the index: current SQLite-backed records include facts, tasks, collaboration state, and workbench metadata. Use the verified backup/recovery procedure in [deploy/DOCKER.md](deploy/DOCKER.md).
@@ -118,9 +120,9 @@ Do not delete `.vault/index.db` to rebuild the index: current SQLite-backed reco
   "mcpServers": {
     "ai-brain-vault": {
       "command": "node",
-      "args": ["C:/Users/strik/Desktop/AI brain/dist/mcp-stdio.js"],
+      "args": ["C:/path/to/brain-mcp/dist/mcp-stdio.js"],
       "env": {
-        "VAULT_ROOT": "C:/Users/strik/Desktop/AI brain/vault"
+        "VAULT_ROOT": "C:/path/to/private-vault"
       }
     }
   }

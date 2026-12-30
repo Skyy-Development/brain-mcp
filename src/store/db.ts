@@ -2,7 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 
-const SCHEMA_VERSION = 7;
+const SCHEMA_VERSION = 8;
 
 const SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS meta (
@@ -294,6 +294,20 @@ CREATE TABLE IF NOT EXISTS verifications (
 );
 
 CREATE INDEX IF NOT EXISTS idx_verifications_target ON verifications(target_type, target_id, checked_at DESC);
+
+-- A detector may retract one obsolete review-only finding without mutating its
+-- historical evidence, or changing the target's factual confidence.
+CREATE TABLE IF NOT EXISTS verification_resolutions (
+  finding_id  INTEGER PRIMARY KEY REFERENCES verifications(id) ON DELETE CASCADE,
+  resolved_at TEXT NOT NULL,
+  detector    TEXT NOT NULL,
+  reason      TEXT NOT NULL
+);
+
+CREATE VIEW IF NOT EXISTS unresolved_verifications AS
+SELECT v.* FROM verifications v
+WHERE NOT EXISTS (SELECT 1 FROM verification_resolutions r WHERE r.finding_id = v.id);
+
 
 -- 3. Agent Collaboration Layer (Atomic Multi-File Leases, Conflict Detection & Commit-Pinned Handoffs)
 CREATE TABLE IF NOT EXISTS work_claims (

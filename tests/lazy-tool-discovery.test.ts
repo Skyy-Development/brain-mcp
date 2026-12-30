@@ -150,6 +150,12 @@ describe("compact, category-aware tool discovery", () => {
         ["trace transitive dependency paths", "vault_trace"],
         ["impact reverse dependencies affected tests", "vault_impact"],
         ["task-focused context bundle strict token budget", "vault_context"],
+        ["detect contradictions and stale facts in memory before changing project notes", "vault_verify"],
+        ["trace the transitive import chain between two source files", "vault_trace"],
+        ["find which regression tests are affected by changed files", "vault_impact"],
+        ["combine search, read, facts and tasks in one request", "vault_batch"],
+        ["return changed notes since my last read and known revisions", "vault_delta"],
+        ["handoff inbox and readiness for an agent", "vault_handoff_brief"],
       ] as const;
       let correctFirst = 0;
       const intentResults: Array<{ target: string; first: string | undefined }> = [];
@@ -162,6 +168,7 @@ describe("compact, category-aware tool discovery", () => {
         intentResults.push({ target, first: routedNames[0] });
       }
       console.log("TOOL_INTENT_FIXTURES " + JSON.stringify({ top1: correctFirst, tested: intentFixtures.length, results: intentResults }));
+      expect(correctFirst).toBe(intentFixtures.length);
       const categories = jsonResult(await client.callTool({ name: "vault_tools", arguments: { max_tokens: 600 } }), 600);
       expect(categories).toMatchObject({ mode: "categories", availableTools: server.toolCatalog().length });
       expect((categories.items as Array<{ category: string }>).map((item) => item.category)).toContain("discovery");

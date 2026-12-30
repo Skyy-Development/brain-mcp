@@ -126,6 +126,91 @@ describe("one-call task context and exact resolution", () => {
     });
   });
 
+  it("ranks live-shaped GPU timing evidence ahead of generic Full/release distractors and outdated sections", async () => {
+    await usingMcp(async (engine, client) => {
+      const { checkpoint } = fixture(engine);
+      const note = engine.write({ id: "not-ai-timing", title: "VerseFlow v0.2 acoustic synchronization and GPU scheduling", project: PROJECT, force: true,
+        tldr: "Current GPU inference requires CUDA; source lyrics stay unchanged.",
+        body: [
+          "## Model and controls",
+          "### Full GPU synchronization timing release (historical pre-push verification)",
+          "OLD_TIMING_GUIDANCE: Full GPU synchronization timing release had shorter word durations and an old benchmark.",
+          "### Sustained-vocal release boundaries (current)",
+          "CURRENT_TIMING_GUIDANCE: preserve held syllable endings in Full GPU sync timing; do not revert to old short durations.",
+        ].join("\n") });
+      const current = engine.addFact({ project: PROJECT, entity: "GPU inference timing", fact: "Full v0.2 sync requires CUDA and preserves held-note timing boundaries.", sourceNote: note.id, commitSha: SHA, stage: "tested" }).record;
+      const older = engine.addFact({ project: PROJECT, entity: "Historical GPU sync timing", fact: "Full v0.2 synchronization timing used preliminary historical benchmarks.", sourceNote: note.id, commitSha: OLD, stage: "tested" }).record;
+      const unrelatedAudio = engine.addFact({ project: PROJECT, entity: "CDN retention", fact: "Source audio export removed; media retention twelve hours.", commitSha: SHA }).record;
+      const unrelated = engine.addFact({ project: PROJECT, entity: "CI run", fact: "Weekly manual full regression release passed.", commitSha: SHA }).record;
+      const GPUOnly = engine.addFact({ project: PROJECT, entity: "GPU texture rendering", fact: "Full release optimized unrelated viewport composition.", commitSha: SHA }).record;
+      // More distractors than the previous 33-fact topical cap, newer than the
+      // relevant facts. Write via production API, then set stable timestamps.
+      for (let i = 0; i < 40; i++) {
+        engine.addFact({ project: PROJECT, entity: `CI check ${i}`, fact: `Full regression release queue entry ${i} finished.`, commitSha: SHA });
+      }
+      engine.vdb.db.prepare("UPDATE facts SET updated_at='2026-12-30T00:00:00.000Z' WHERE entity LIKE 'CI%'").run();
+      engine.vdb.db.prepare("UPDATE facts SET updated_at='2026-12-28T00:00:00.000Z' WHERE id=?").run(current.id);
+      const before = JSON.stringify(engine.vdb.db.prepare("SELECT * FROM synapses ORDER BY note_a,note_b").all());
+      const task = "Understand latest Full v0.2 release timing and GPU audio synchronization requirements";
+      for (const budget of [150, 250, 600, 1400, 2400]) {
+        const { parsed } = await context(client, budget, { task });
+        expect(parsed.checkpoint).toMatchObject({ id: checkpoint.id, commitSha: SHA });
+        const displayedFacts = parsed.facts ?? [];
+        expect(displayedFacts.filter((f: any) => f.relevant).map((f: any) => f.id).sort()).toEqual(displayedFacts.filter((f: any) => [current.id, older.id].includes(f.id)).map((f: any) => f.id).sort());
+        if (budget >= 600) {
+          expect(parsed.facts[0]).toMatchObject({ id: current.id, relevant: true, commitSha: SHA });
+          expect(parsed.notes[0]).toMatchObject({ id: note.id, slice: { heading: expect.stringContaining("current"), text: expect.stringContaining("CURRENT_TIMING_GUIDANCE") } });
+          expect(parsed.notes[0].slice.historical).toBeUndefined();
+          expect(JSON.stringify(parsed.notes)).not.toContain("OLD_TIMING_GUIDANCE");
+          expect(displayedFacts.find((f: any) => f.id === unrelatedAudio.id)?.relevant).toBeUndefined();
+          expect(displayedFacts.find((f: any) => f.id === unrelated.id)?.relevant).toBeUndefined();
+          expect(displayedFacts.find((f: any) => f.id === GPUOnly.id)?.relevant).toBeUndefined();
+        }
+      }
+      const plain = (await context(client, 600, { task: "Understand latest audio synchronization and GPU requirements" })).parsed;
+      expect(plain.facts[0].id).toBe(current.id);
+      expect(plain.facts.find((f: any) => f.id === unrelatedAudio.id)?.relevant).toBeUndefined();
+      expect(plain.facts.find((f: any) => f.id === GPUOnly.id)?.relevant).toBeUndefined();
+      const currentFix = (await context(client, 1400, { task: "Fix previously missed Full GPU timing synchronization" })).parsed;
+      expect(currentFix.notes[0].slice).toMatchObject({ text: expect.stringContaining("CURRENT_TIMING_GUIDANCE") });
+      const historic = (await context(client, 1800, { task: `Show historical Full GPU synchronization timing from ${OLD}` })).parsed;
+      expect(historic.facts[0]).toMatchObject({ id: older.id, commitSha: OLD });
+      expect(historic.notes[0].slice).toMatchObject({ historical: true, text: expect.stringContaining("OLD_TIMING_GUIDANCE") });
+      const broad = (await context(client, 1000, { task: "latest full release" })).parsed;
+      expect(broad.facts.every((f: any) => f.relevant !== true)).toBe(true);
+      expect(JSON.stringify(engine.vdb.db.prepare("SELECT * FROM synapses ORDER BY note_a,note_b").all())).toBe(before);
+    });
+  });
+
+  it("fits explicitly requested verified code pointers before generic evidence, retaining exact identities at small budgets", async () => {
+    await usingMcp(async (engine, client) => {
+      const { checkpoint } = fixture(engine);
+      const db = engine.vdb.db;
+      const repo = "https://github.com/example/context";
+      for (const [file, name, line, hash] of [["src/services/cinematic-director.js", "planDirector", 323, "a".repeat(64)], ["src/routes/director.js", "director", 18, "b".repeat(64)]] as const) {
+        db.prepare(`INSERT INTO code_files (repo_root,rel_path,language,content_hash,line_count,indexed_at,content,commit_sha) VALUES (?,?,?,?,?,?,?,?)`)
+          .run(repo, file, "javascript", hash, line+5, new Date().toISOString(), `export function ${name}(){}`, SHA);
+        db.prepare(`INSERT INTO code_symbols (repo_root,rel_path,name,kind,signature,start_line,end_line) VALUES (?,?,?,?,?,?,?)`)
+          .run(repo, file, name, "function", `${name}()`, line, line+2);
+      }
+      db.prepare("INSERT INTO meta(key,value) VALUES (?,?)").run(`code_head:${repo}`, SHA);
+      db.prepare("INSERT INTO meta(key,value) VALUES (?,?)").run(`code_policy:${repo}`, "json-imports-v1:maxFiles=5000");
+      const args = { task: TASK + " director", repo_root: repo, symbols: ["planDirector", "director", "unresolved-" + "x".repeat(90)] };
+      const low = (await context(client, 150, args)).parsed;
+      expect(low.checkpoint).toMatchObject({ id: checkpoint.id, commitSha: SHA });
+      const compact = (await context(client, 250, args)).parsed;
+      expect(compact.checkpoint).toMatchObject({ id: checkpoint.id, commitSha: SHA });
+      expect(compact.code).toMatchObject({ status: "verified_cached_index", repo, commitSha: SHA,
+        items: [{ name: "planDirector", path: "src/services/cinematic-director.js", startLine: 323, endLine: 325, contentHash: "a".repeat(64) },
+          { name: "director", path: "src/routes/director.js", startLine: 18, endLine: 20, contentHash: "b".repeat(64) }] });
+      expect(compact.omitted.code).toBe(3 - compact.code.items.length - (compact.code.unresolved?.length ?? 0));
+      console.log(`[TASK_CONTEXT_CODE] 250-token budget: ${compact.code.items.length} verified exact pointers (${compact.omitted.code} requested names omitted for budget).`);
+      const ample = (await context(client, 1200, args)).parsed;
+      expect(ample.code).toMatchObject({ status: "verified_cached_index", commitSha: SHA, items: [{ name: "planDirector" }, { name: "director" }], unresolved: [args.symbols[2]] });
+      expect(ample.omitted.code).toBe(0);
+    });
+  });
+
   it("resolves project and exact note identifiers while reporting title ambiguity and respecting scope", async () => {
     await usingMcp(async (engine, client) => {
       engine.write({ id: "not-one", title: "Same title", project: PROJECT, force: true, body: "## Context\nOne." });

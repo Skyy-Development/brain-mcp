@@ -1,0 +1,13 @@
+.git
+.env
+.env.*
+node_modules
+dist
+coverage
+**/__pycache__
+**/*.pyc
+.vault
+vault
+*.db
+*.db-wal
+*.db-shm
