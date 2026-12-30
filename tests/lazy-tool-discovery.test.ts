@@ -189,6 +189,105 @@ describe("compact, category-aware tool discovery", () => {
     } finally { await close(); cleanup(); }
   });
 
+  it("separates reverse traversal, change impact, candidate tests and note paths at the live discovery budget", async () => {
+    const { engine, cleanup } = tempEngine();
+    const { client, close } = await connect(engine);
+    try {
+      const fixtures = [
+        ["Find transitive importers and candidate test files for changed paths", "vault_impact"],
+        ["Find candidate tests for changed modules", "vault_impact"],
+        ["Show test candidates for a patch", "vault_impact"],
+        ["List reverse dependents of changed files", "vault_impact"],
+        ["Find transitive importers of modified source files", "vault_impact"],
+        ["Find dependencies that import this changed module", "vault_impact"],
+        ["What breaks if I change a renderer module?", "vault_impact"],
+        ["Given changed paths, which files and tests are impacted?", "vault_impact"],
+        ["Which files and tests are affected by my patch?", "vault_impact"],
+        ["Search notes mentioning candidate tests", "vault_search"],
+        ["Verify stale facts concerning candidate tests", "vault_verify"],
+        ["Read the note about reverse dependents of changed files", "vault_read"],
+        ["Search my notes for candidate tests", "vault_search"],
+        ["Read the note about candidate test files", "vault_read"],
+        ["Search documented notes about what breaks if I edit render.js", "vault_search"],
+        ["Save my candidate tests in a new note", "vault_write"],
+        ["Verify whether our note about candidate tests is stale", "vault_verify"],
+        ["Search project notes for reverse importers of an edited path", "vault_search"],
+        ["Stash a list of candidate tests", "vault_stash"],
+        ["Search for candidate tests in documentation", "vault_search"],
+        ["Trace candidate test file imports between two files", "vault_trace"],
+        ["Trace a path from one candidate test file to another", "vault_trace"],
+        ["Trace dependencies from src/foo.js to candidate test files", "vault_trace"],
+        ["Trace the path from renderer.js to timing.js and include candidate tests if known", "vault_trace"],
+        ["Trace transitive importers and list candidate tests for changed files", "vault_impact"],
+        ["Trace transitive importers, no candidate tests", "vault_trace"],
+        ["Find candidate tests mentioned in a note", "vault_search"],
+        ["Find a note about candidate tests", "vault_search"],
+        ["Read the section describing candidate test files", "vault_read"],
+        ["Trace dependencies from renderer to cinematic-director and note candidate tests", "vault_trace"],
+        ["Trace the history of note changes from revision one to revision two", "vault_diff"],
+        ["Follow a handoff from agent A to agent B", "vault_handoff_brief"],
+        ["Trace a verification problem from stale fact to note", "vault_verify"],
+        ["Trace a stack trace from the log to an artifact and stash it", "vault_stash"],
+        ["Read recorded candidate tests in a note", "vault_read"],
+        ["Verify the claim that these candidate tests are relevant", "vault_verify"],
+        ["Read the project overview and candidate tests in one call", "vault_batch"],
+        ["Batch search notes, candidate tests, and facts", "vault_batch"],
+        ["Create a note describing candidate tests", "vault_write"],
+        ["Update the candidate tests section of a note", "vault_patch"],
+        ["Find a path from renderer.js to timing.js and include candidate tests", "vault_trace"],
+        ["Show a path from renderer.js to timing.js and include candidate tests", "vault_trace"],
+        ["What files depend on the files I changed?", "vault_impact"],
+        ["Which tests are relevant to this patch?", "vault_impact"],
+        ["Trace reverse dependencies chain from src/a.ts to tests/x.ts", "vault_trace"],
+        ["Which tests should I rerun after editing the renderer?", "vault_impact"],
+        ["Trace transitive importers of src/services/renderer.js", "vault_trace"],
+        ["Trace dependencies of a changed file", "vault_trace"],
+        ["Trace transitive imports from renderer to cinematic-director", "vault_trace"],
+        ["Trace a dependency path from renderer to the AI timing implementation", "vault_trace"],
+        ["Trace the transitive import chain between two source files", "vault_trace"],
+        ["Trace a path between project notes", "vault_path"],
+        ["Find a path between two notes about rendering", "vault_path"],
+        ["vault_tools", "vault_tools"],
+        ["TOOLS", "vault_tools"],
+      ] as const;
+      const results: Array<{ intent: string; expected: string; actual: string | undefined }> = [];
+      for (const [intent, expected] of fixtures) {
+        const route = jsonResult(await client.callTool({ name: "vault_tools", arguments: { intent, limit: 3, max_tokens: 250 } }), 250);
+        const actual = (route.items as Array<{ name: string }>)[0]?.name;
+        results.push({ intent, expected, actual });
+      }
+      console.log("TOOL_DIRECTIONAL_INTENT_FIXTURES " + JSON.stringify({ top1: results.filter((r) => r.actual === r.expected).length, tested: results.length, results }));
+      expect(results.filter((r) => r.actual !== r.expected)).toEqual([]);
+      // Direction alone is an ambiguous trace/impact request, but must surface
+      // a code-analysis tool rather than unrelated note/project browsing.
+      const reverse = jsonResult(await client.callTool({ name: "vault_tools", arguments: { intent: "List downstream importers of src/services/renderer.js", limit: 3, max_tokens: 250 } }), 250);
+      expect(["vault_trace", "vault_impact"]).toContain((reverse.items as Array<{ name: string }>)[0]?.name);
+      const scopedAlias = jsonResult(await client.callTool({ name: "vault_tools", arguments: { intent: "vault_tools", category: "code", limit: 3, max_tokens: 250 } }), 250);
+      expect(scopedAlias).toMatchObject({ status: "no_match", total: 0 });
+      const ambiguous = jsonResult(await client.callTool({ name: "vault_tools", arguments: { intent: "and or the", limit: 3, max_tokens: 250 } }), 250);
+      expect(ambiguous).toMatchObject({ status: "no_match", total: 0 });
+    } finally { await close(); cleanup(); }
+  });
+
+  it("routes every exact registered name, purpose and first-sentence description before incidental terms", async () => {
+    const { engine, cleanup } = tempEngine();
+    const { client, server, close } = await connect(engine);
+    try {
+      const catalog = server.toolCatalog();
+      const fixtures = catalog.flatMap((entry) => [entry.name, entry.purpose, entry.description.split(/(?<=[.!?])\s+|\r?\n/u, 1)[0] ?? ""].map((intent) => ({ intent, expected: entry.name })));
+      const results: Array<{ intent: string; expected: string; actual: string | undefined }> = [];
+      for (const { intent, expected } of fixtures) {
+        expect(intent.length).toBeGreaterThan(0);
+        expect(intent.length).toBeLessThanOrEqual(400);
+        const route = jsonResult(await client.callTool({ name: "vault_tools", arguments: { intent: ` ${intent.toUpperCase()} `, limit: 3, max_tokens: 250 } }), 250);
+        const actual = (route.items as Array<{ name: string }>)[0]?.name;
+        results.push({ intent, expected, actual });
+      }
+      console.log("TOOL_REGISTERED_INTENT_FIXTURES " + JSON.stringify({ top1: results.filter((r) => r.actual === r.expected).length, tested: results.length }));
+      expect(results.filter((r) => r.actual !== r.expected)).toEqual([]);
+    } finally { await close(); cleanup(); }
+  });
+
   it("returns exact registered schema for one tool and one nested argument; never presents a partial schema", async () => {
     const { engine, cleanup } = tempEngine();
     const { client, server, close } = await connect(engine);

@@ -136,6 +136,46 @@ const INTENT_ROUTES: ReadonlyArray<{ tool: string; phrase: RegExp; score: number
   { tool: "vault_handoff_brief", phrase: /\b(?:handoff (?:inbox|readiness|brief|status)|handoffs? (?:waiting|ready|assigned))\b/i, score: 24 },
 ];
 
+// Both code tools support reverse traversal. These additional directional
+// signals only apply to operational requests, not saved-knowledge retrieval.
+const DIRECTION_ROUTES: typeof INTENT_ROUTES = [
+  { tool: "vault_impact", phrase: /^\s*(?:(?:please|can you|could you|i want to|i need to)\s+)?(?:(?:find|list|show|identify|select|recommend|return|determine|what|which|give|suggest)\b.{0,90}\b)?(?:candidate\s+tests?|tests?\s+candidates?)\b/i, score: 48 },
+  { tool: "vault_impact", phrase: /^\s*(?:(?:please|can you|could you)\s+)?(?:trace|follow)\b.{0,75}\b(?:and|then)\s+(?:list|find|identify|show|select|recommend|return)\s+(?:(?:the|all|relevant|likely)\s+){0,3}(?:candidate\s+tests?|tests?\s+candidates?)\b.{0,40}\b(?:chang\w*|modif\w*|edit\w*|patch|commit)\b/i, score: 58 },
+  { tool: "vault_impact", phrase: /\b(?:direct|transitive|reverse|downstream)\s+(?:importers?|dependents?)\b.{0,60}\b(?:chang(?:e[sd]?|ing)|modif\w*|edit\w*|patch(?:es)?)\b/i, score: 40 },
+  { tool: "vault_impact", phrase: /\b(?:chang(?:e[sd]?|ing)|modif\w*|edit\w*|patch(?:es)?)\b.{0,60}\b(?:direct|transitive|reverse|downstream)\s+(?:importers?|dependents?)\b/i, score: 40 },
+  { tool: "vault_impact", phrase: /\b(?:imports?|depends?\s+on)\s+(?:(?:this|that|the|a|an)\s+)?(?:changed|modified|edited)\s+(?:files?|paths?|modules?|code|source)\b/i, score: 40 },
+  { tool: "vault_impact", phrase: /\b(?:files?|modules?|tests?|importers?|dependents?)\b.{0,50}\b(?:affected|impacted)\b.{0,40}\b(?:chang\w*|commit|patch|edit\w*)\b/i, score: 40 },
+  { tool: "vault_impact", phrase: /\b(?:affected|impacted)\s+(?:files?|modules?|tests?|importers?|dependents?)\b.{0,40}\b(?:chang\w*|commit|patch|edit\w*)\b/i, score: 40 },
+  { tool: "vault_impact", phrase: /\b(?:chang(?:e[sd]?|ing)|modif\w*|edit\w*|commit|patch)\b.{0,50}\b(?:files?|modules?|tests?|importers?|dependents?)\b.{0,50}\b(?:affected|impacted)\b/i, score: 40 },
+  { tool: "vault_impact", phrase: /\b(?:breaks?|fails?)\s+(?:if|when|after)\b.{0,45}\b(?:chang(?:e[sd]?|ing)|modif\w*|edit\w*)\b/i, score: 40 },
+  { tool: "vault_trace", phrase: /\b(?:direct|transitive|reverse|downstream)\s+(?:importers?|dependents?)\b/i, score: 20 },
+  { tool: "vault_trace", phrase: /\b(?:trace|follow)\b.{0,45}\b(?:direct|transitive|reverse|downstream)\s+(?:importers?|dependents?)\b/i, score: 44 },
+  { tool: "vault_trace", phrase: /\b(?:trace|follow|find|show)\b.{0,70}\b(?:dependenc(?:y|ies)|imports?|calls?|code)\b.{0,30}\b(?:path|chain)\b.{0,60}\b(?:between|from)\b/i, score: 44 },
+  { tool: "vault_trace", phrase: /\b(?:trace|follow|(?:find|show)(?=.{0,45}\b(?:path|chain)\b))\b(?=.{0,150}(?:\b(?:dependenc(?:y|ies)|imports?|importers?|call\s+(?:chain|graph|path)|code|modules?|symbols?|(?:source|test)\s+files?|between\s+(?:two|the two)\s+files?)\b|\.[cm]?[jt]sx?\b)).{0,75}\b(?:from\b.{1,65}\bto\b|between\b.{1,65}\band\b|between\s+(?:two|the two)\s+(?:source\s+|test\s+|code\s+)?(?:files?|modules?|symbols?))\b/i, score: 64 },
+  { tool: "vault_path", phrase: /\b(?:path|chain)\s+(?:between|from)\b.{0,30}\bnotes?\b/i, score: 70 },
+  { tool: "vault_impact", phrase: /\b(?:files?|modules?)\b.{0,30}\b(?:depends?\s+on|imports?)\b.{0,45}\b(?:changed|modified|edited)\b/i, score: 40 },
+  { tool: "vault_impact", phrase: /\b(?:which|what|likely|relevant)\b.{0,35}\btests?\b.{0,40}\b(?:commit|patch|chang\w*|modif\w*|edit\w*)\b/i, score: 38 },
+];
+
+// A copied registered purpose/description is stronger evidence than shared
+// terms. Normalize only whitespace, case and trailing sentence punctuation.
+function normalizedIntentText(value: string): string {
+  return value.trim().toLowerCase().replace(/\s+/gu, " ").replace(/[.!?]+$/u, "");
+}
+function describesToolExactly(entry: ToolCatalogEntry, normalized: string): boolean {
+  if (!normalized) return false;
+  const firstSentence = entry.description.split(/(?<=[.!?])\s+|\r?\n/u, 1)[0] ?? "";
+  return [entry.purpose, entry.description, firstSentence].some((value) => normalizedIntentText(value) === normalized);
+}
+
+// A code-analysis term can also be the subject of explicit memory or text
+// retrieval, verification or storage. In those cases preserve the prior
+// lexical ranking; do not activate the new high-specificity code bonuses.
+const TOPIC_LOOKUP = /^\s*(?:(?:please|can you|could you|i want to|i need to)\s+)?(?:search|find|read|look\s+up|query|list|review|inspect|verify|audit|check|show)\s+(?:(?:for|through|in|a|an|the|all|my|our|saved|existing|project|related|indexed|stale|current|written|documented|whether)\s+){0,6}(?:notes?|facts?|memory|knowledge|documentation|docs?|sections?)\b/i;
+const TEXT_LOOKUP = /^\s*(?:(?:please|can you|could you)\s+)?(?:search|find|read|look\s+up|query)\b(?:.{0,80}\b(?:mentioned|documented|recorded|stored|written|listed|described|contained)\s+in\s+(?:\w+\s+){0,4}(?:notes?|facts?|memory|knowledge|documentation|docs?)\b|.{0,40}\b(?:indexed\s+|repository\s+|local\s+)?source\s+code\s+(?:for|mention\w*|contain\w*)\b)/i;
+const SEARCH_LOCATION = /^\s*(?:(?:please|can you|could you)\s+)?(?:search|look\s+up|query)\b.{0,80}\bin\s+(?:\w+\s+){0,4}(?:notes?|facts?|memory|knowledge|documentation|docs?|source\s+code)\b/i;
+const MEMORY_WRITE = /^\s*(?:(?:please|can you|could you|i want to)\s+)?(?:(?:stash|offload)\b|(?:save|write|create|append|store|update|patch|edit)\b.{0,90}\b(?:in|as|to|into)\s+(?:\w+\s+){0,4}(?:notes?|memory|knowledge|facts?)\b)/i;
+
 /** Deterministic lexical intent ranking; never runs a tool, learns, or loads schemas. */
 export function routeToolCatalog(entries: readonly ToolCatalogEntry[], opts: {
   intent?: string; category?: ToolCategory;
@@ -143,18 +183,25 @@ export function routeToolCatalog(entries: readonly ToolCatalogEntry[], opts: {
   const scoped = entries.filter((entry) => !opts.category || entry.category === opts.category);
   const intent = opts.intent?.trim();
   if (!intent) return scoped;
-  const query = tokens(intent);
-  if (!query.size) return [];
   const exact = intent.toLowerCase();
+  const query = tokens(intent);
+  // "vault_tools" and its alias contain only stopwords. Exact registered
+  // names must remain discoverable even when there are no lexical tokens.
+  if (!query.size) return scoped.filter((entry) => exact === entry.name || `vault_${exact}` === entry.name);
+  const normalized = normalizedIntentText(intent);
+  const savedKnowledgeTopic = TOPIC_LOOKUP.test(intent) || TEXT_LOOKUP.test(intent)
+    || SEARCH_LOCATION.test(intent) || MEMORY_WRITE.test(intent);
   const bonuses = new Map<string, number>();
-  for (const route of INTENT_ROUTES) if (route.phrase.test(intent)) {
+  const routes = savedKnowledgeTopic ? INTENT_ROUTES : [...INTENT_ROUTES, ...DIRECTION_ROUTES];
+  for (const route of routes) if (route.phrase.test(intent)) {
     bonuses.set(route.tool, Math.max(bonuses.get(route.tool) ?? 0, route.score));
   }
   const ranked = scoped.map((entry, order) => {
     const nameTokens = tokens(entry.name);
     const keywordTokens = tokens(entry.keywords);
     const descriptionTokens = tokens(`${entry.purpose} ${entry.description}`);
-    let score = exact === entry.name || `vault_${exact}` === entry.name ? 1000 : (bonuses.get(entry.name) ?? 0);
+    let score = exact === entry.name || `vault_${exact}` === entry.name ? 1000
+      : describesToolExactly(entry, normalized) ? 100 : (bonuses.get(entry.name) ?? 0);
     for (const word of query) {
       if (nameTokens.has(word)) score += 6;
       if (keywordTokens.has(word)) score += 3;
