@@ -106,10 +106,20 @@ export class DuplicateNoteError extends Error {
   }
 }
 
+export interface BriefOptions {
+  project?: string;
+  topic?: string;
+  budgetTokens?: number;
+  excludeIds?: string[];
+  agent?: string;
+  learn?: boolean;
+}
+
 export interface BriefResult {
   scope: string;
   text: string;
   includedIds: string[];
+  includedNotes: Array<Pick<NoteRecord, "id" | "rev" | "title" | "path" | "type" | "contentHash">>;
   includedFacts: FactRecord[];
   tokensServed: number;
   baselineTokens: number;
@@ -275,14 +285,11 @@ export class VaultEngine {
    * 1-call context hydrator: packs project overview, active decisions,
    * latest checkpoint, and top matching notes strictly within budgetTokens.
    */
-  brief(opts: {
-    project?: string;
-    topic?: string;
-    budgetTokens?: number;
-    excludeIds?: string[];
-    agent?: string;
-    learn?: boolean;
-  }): BriefResult {
+  brief(opts: BriefOptions): BriefResult {
+    return this.buildBrief(opts);
+  }
+
+  private buildBrief(opts: BriefOptions, hybridHits?: SearchHit[]): BriefResult {
     const start = performance.now();
     const budget = opts.budgetTokens ?? this.config.defaultBriefTokens;
     const normProject = normalizeProjectSlug(opts.project) ?? undefined;
@@ -335,14 +342,14 @@ export class VaultEngine {
     // 3. Topic-matched FTS hits prioritized ahead of generic decisions when topic is set
     const topicSnippets = new Map<string, string>();
     if (opts.topic?.trim()) {
-      const searchRes = searchVaultNotes(this.vdb.db, {
+      const hits = hybridHits ?? searchVaultNotes(this.vdb.db, {
         query: opts.topic,
         project: opts.project,
         mode: "hybrid",
         excludeIds: Array.from(seen),
         limit: 8,
-      });
-      for (const hit of searchRes.hits) {
+      }).hits;
+      for (const hit of hits) {
         addCandidate(hit.note);
         if (hit.snippet) topicSnippets.set(hit.note.id, hit.snippet);
       }
@@ -366,8 +373,7 @@ export class VaultEngine {
       : listFacts(this.vdb.db, { project: normProject, limit: 6 });
     // Recent unrelated facts or a topic filter must not bury the last known
     // commit. Prefer project-local evidence to global facts.
-    const commitFacts = listFacts(this.vdb.db, { project: normProject, commitOnly: true, limit: 1 });
-    const latestCommit = commitFacts[0];
+    const [latestCommit] = listFacts(this.vdb.db, { project: normProject, commitOnly: true, limit: 1 });
     if (latestCommit) {
       const prior = fallbackFacts.findIndex((f) => f.id === latestCommit.id);
       if (prior >= 0) fallbackFacts.splice(prior, 1);
@@ -497,7 +503,10 @@ export class VaultEngine {
     });
 
     // Never learn an association with a note omitted by the budget.
-    const includedIds = picked.filter((n) => bounded.text.includes(`[${n.id}]`)).map((n) => n.id);
+    const includedNotes = picked
+      .filter((n) => bounded.text.includes(`[${n.id}]`))
+      .map(({ id, path, title, type, rev, contentHash }) => ({ id, path, title, type, rev, contentHash }));
+    const includedIds = includedNotes.map((n) => n.id);
     if (opts.learn !== false && opts.agent !== "web-ui" && includedIds.length > 0) {
       this.cognition.recordActivation(
         this.vdb,
@@ -511,6 +520,7 @@ export class VaultEngine {
       scope: scopeLabel,
       text: bounded.text,
       includedIds,
+      includedNotes,
       includedFacts: fallbackFacts.filter((f) => bounded.text.includes(`[${f.id}]`)),
       tokensServed: bounded.keptTokens,
       baselineTokens,
@@ -889,14 +899,7 @@ export class VaultEngine {
   /**
    * Async topic-aware brief using true hybrid semantic+BM25+graph search + atomic facts.
    */
-  async briefAsync(opts: {
-    project?: string;
-    topic?: string;
-    budgetTokens?: number;
-    excludeIds?: string[];
-    agent?: string;
-    learn?: boolean;
-  }): Promise<BriefResult> {
+  async briefAsync(opts: BriefOptions): Promise<BriefResult> {
     if (!opts.topic?.trim() || !this.embeddings.enabled) {
       return this.brief(opts);
     }
@@ -909,30 +912,9 @@ export class VaultEngine {
       limit: 5,
       agent: opts.agent,
     });
-    const base = this.brief(opts);
-    const missingFromBase = hybridRes.hits.filter((h) => !base.includedIds.includes(h.note.id));
-    if (missingFromBase.length === 0) return base;
-
-    const additions = missingFromBase.slice(0, 3);
-    const extra = additions
-      .map(
-        (h) =>
-          `- [${h.note.id}] ${h.note.title} (${h.matchSource}|~${h.note.tokenCount}t|rev:${h.note.rev}) — ${h.note.tldr}`,
-      )
-      .join("\n");
-    const merged = `${base.text}\n\nSEMANTIC/GRAPH MATCHES:\n${extra}`;
-    const budget = opts.budgetTokens ?? this.config.defaultBriefTokens;
-    const bounded = truncateToTokenBudget(merged, budget, "call vault_read(id, level='summary')");
-    return {
-      ...base,
-      text: bounded.text,
-      includedIds: [...base.includedIds, ...additions.map((h) => h.note.id)]
-        .filter((id) => bounded.text.includes(`[${id}]`)),
-      includedFacts: base.includedFacts.filter((f) => bounded.text.includes(`[${f.id}]`)),
-      tokensServed: bounded.keptTokens,
-      baselineTokens: base.baselineTokens + additions.reduce((s, h) => s + h.note.tokenCount, 0),
-      truncated: base.truncated || bounded.truncated,
-    };
+    // Budget all candidates together so semantic hits do not get appended
+    // after an already-truncated brief, or counted as delivered when omitted.
+    return this.buildBrief(opts, hybridRes.hits);
   }
 
   addFact(opts: {
@@ -1367,6 +1349,7 @@ export class VaultEngine {
       expires_at: opts.expiresAt === undefined ? existing?.expiresAt ?? null : opts.expiresAt,
     };
 
+    if (facts.some((item) => !item.fact.trim())) throw new Error("A fact must not be empty.");
     const parsed = this.persistNote(existing, relPath, frontmatter, rawBody);
     for (const fact of facts) {
       this.addFact({ ...fact, project, sourceNote: id });

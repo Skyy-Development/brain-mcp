@@ -14,10 +14,10 @@ export async function backupVaultDatabase(
   if (!fs.statSync(dbPath, { throwIfNoEntry: false })?.isFile()) {
     throw new Error(`Vault database not found: ${dbPath}`);
   }
-  if (!destination.trim() || /[-](wal|shm|journal)$/i.test(destination)) {
+  const target = path.resolve(destination);
+  if (!destination.trim() || /-(wal|shm|journal)$/i.test(target)) {
     throw new Error("Provide a new backup file path, avoiding SQLite sidecar names.");
   }
-  const target = path.resolve(destination);
   for (const suffix of ["", "-wal", "-shm", "-journal"]) {
     if (fs.lstatSync(target + suffix, { throwIfNoEntry: false })) {
       throw new Error(`Backup destination or sidecar already exists: ${target + suffix}`);

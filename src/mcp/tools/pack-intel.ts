@@ -274,7 +274,7 @@ export function registerIntelToolPack(ctx: ToolPackContext): void {
             },
           ],
         };
-      });
+      }, args.max_tokens);
     },
   );
 }

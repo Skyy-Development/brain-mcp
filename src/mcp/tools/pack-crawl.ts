@@ -73,7 +73,7 @@ export function registerCrawlToolPack(ctx: ToolPackContext): void {
           },
           _crawl: res.trace,
         };
-      });
+      }, args.budget_tokens);
     },
   );
 }

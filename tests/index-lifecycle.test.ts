@@ -3,6 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { VaultEngine } from "../src/store/engine.js";
+import { reindexVault } from "../src/store/indexer.js";
 import { getNoteByIdOrPath } from "../src/store/search.js";
 
 describe("Index lifecycle", () => {
@@ -75,5 +76,22 @@ describe("Index lifecycle", () => {
         expect(text.includes(slug)).toBe(slug === (note.project ?? "personal"));
       }
     }
+  });
+  it("keeps revisions after an unlink-first rename, and resolves a vault-relative link to the new path", () => {
+    const target = engine.write({ title: "Moving", body: "Original" });
+    const from = engine.write({ title: "Source", body: "See [[02_AREAS/Moved.md#Details|target]]" });
+    const old = path.join(root, target.path);
+    fs.renameSync(old, path.join(root, "02_AREAS", "Moved.md"));
+    engine.syncExternalFile(old);
+    expect(engine.graph({ id: from.id }).edges).toContainEqual(
+      expect.objectContaining({ sourceId: from.id, targetId: target.id }),
+    );
+    expect(engine.vdb.db.prepare("SELECT rev FROM note_revisions WHERE note_id = ?").get(target.id)).toEqual({ rev: 1 });
+  });
+
+  it("leaves existing notes intact if a scan cannot open the root", () => {
+    const note = engine.write({ title: "Store", body: "Original" });
+    expect(() => reindexVault(engine.vdb, path.join(root, "missing"), true)).toThrow();
+    expect(engine.read({ id: note.id, level: "full" }).content).toContain("Original");
   });
 });

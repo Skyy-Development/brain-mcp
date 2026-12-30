@@ -4,6 +4,7 @@ import path from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { estimateTokens } from "../src/core/tokens.js";
 import { sha256 } from "../src/core/fs-atomic.js";
 import { createVaultMcpServer } from "../src/mcp/server.js";
 import { VaultEngine } from "../src/store/engine.js";
@@ -73,6 +74,7 @@ describe("Structured collaboration, code and workbench results", () => {
     const read = await invoke("vault_workbench", {
       action: "read_file", file: "entry.ts", repo_root, commit_sha, max_tokens: 150,
     });
+    expect(estimateTokens((read.content as { text: string }[])[0]!.text)).toBeLessThanOrEqual(150);
     expect(read.structuredContent).toMatchObject({
       truncated: true, data: { file: "entry.ts", startLine: 1, source: "cache", commitSha: commit_sha },
     });
@@ -81,6 +83,20 @@ describe("Structured collaboration, code and workbench results", () => {
     expect(matches.structuredContent).toMatchObject({
       truncated: true, data: { count: 1, items: [{ file: "entry.ts", line: 2, commitSha: commit_sha }] },
     });
+  });
+
+  const png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+X2dIAAAAASUVORK5CYII=";
+
+  it("keeps identical workbench images independent across projects when deleting a copy", async () => {
+    const request = { action: "attach_media", name: "logo", base64: png };
+    const first = await invoke("vault_workbench", { ...request, project: "one" });
+    const second = await invoke("vault_workbench", { ...request, project: "two" });
+    const firstId = (first.structuredContent as { data: { id: string } }).data.id;
+    const secondId = (second.structuredContent as { data: { id: string } }).data.id;
+    expect(firstId).not.toBe(secondId);
+    await invoke("vault_workbench", { action: "delete_media", id: secondId });
+    const copy = await invoke("vault_workbench", { action: "get_media", id: firstId });
+    expect(copy.content).toMatchObject([{ type: "text" }, { type: "image", data: png }]);
   });
 
   it("exposes compact artifact references and reports a skipped note link as partial", async () => {
@@ -92,7 +108,7 @@ describe("Structured collaboration, code and workbench results", () => {
     expect(JSON.stringify(publish.structuredContent)).not.toContain("example contents");
     const media = await invoke("vault_workbench", {
       action: "attach_media", note_id: "missing", name: "image",
-      base64: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+X2dIAAAAASUVORK5CYII=",
+      base64: png,
     });
     expect(media.structuredContent).toMatchObject({
       status: "partial", data: { mimeType: "image/png", errors: [{ id: "missing", code: "NOTE_LINK_SKIPPED" }] },

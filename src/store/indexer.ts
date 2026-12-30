@@ -9,7 +9,6 @@ const IGNORED_DIRS = new Set([".vault", ".git", ".obsidian", "node_modules"]);
 
 export function walkVaultMarkdownFiles(vaultRoot: string): string[] {
   const results: string[] = [];
-  if (!fs.existsSync(vaultRoot)) return results;
 
   const stack: string[] = [path.resolve(vaultRoot)];
   while (stack.length > 0) {
@@ -160,12 +159,14 @@ export function resolveAllLinksInTx(vdb: VaultDatabase): number {
   const byId = new Map<string, string>();
   const byTitle = new Map<string, string>();
   const byBase = new Map<string, string>();
+  const byPath = new Map<string, string>();
 
   for (const row of noteRows) {
     byId.set(row.id.toLowerCase(), row.id);
     byTitle.set(row.title.toLowerCase(), row.id);
-    const base = path.posix.basename(row.path, ".md").toLowerCase();
-    byBase.set(base, row.id);
+    const key = row.path.toLowerCase().replace(/\.md$/, "");
+    byPath.set(key, row.id);
+    byBase.set(path.posix.basename(key), row.id);
   }
 
   const allLinks = db
@@ -177,7 +178,7 @@ export function resolveAllLinksInTx(vdb: VaultDatabase): number {
 
   for (const l of allLinks) {
     const key = l.target_ref.trim().toLowerCase().replace(/\.md$/, "");
-    const found = byId.get(key) ?? byTitle.get(key) ?? byBase.get(key) ?? null;
+    const found = byId.get(key) ?? byPath.get(key) ?? byTitle.get(key) ?? byBase.get(key) ?? null;
     if (found) resolvedCount++;
     if (found !== l.target_id) {
       updateStmt.run(found, l.rowid);

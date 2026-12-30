@@ -4,7 +4,7 @@
 └──────────────────────────────────────────────────────────────────────────────┘
 ```
 
-Deploy the **AI Brain MCP Vault** (24 MCP tools, 3D Spatial Vault UI, live SSE Agent Gaze & 3D Brain Crawler, GitHub PAT sync, OAuth 2.1 + Bearer auth, and SQLite WAL + Markdown storage) anywhere Docker runs.
+Deploy the **AI Brain MCP Vault** (25 MCP tools, 3D Spatial Vault UI, live SSE Agent Gaze & 3D Brain Crawler, GitHub PAT sync, OAuth 2.1 + Bearer auth, and SQLite WAL + Markdown storage) anywhere Docker runs.
 
 ```text
   ChatGPT Cloud / Claude / Antigravity / Browser (3D Studio)
@@ -35,7 +35,8 @@ Deploy the **AI Brain MCP Vault** (24 MCP tools, 3D Spatial Vault UI, live SSE A
 ### Step 1 — Create `.env`
 
 ```bash
-cp .env.example .env
+umask 077
+touch .env
 ```
 
 Generate strong random secrets (PowerShell, Bash, or Node):
@@ -259,6 +260,7 @@ copy off the machine.
 backup_dir=$(mktemp -d "$HOME/brain-backup.XXXXXXXX")
 (
   set -eu
+  test -n "$backup_dir"
   umask 077
   docker compose stop ai-brain-vault
   trap 'docker compose start ai-brain-vault' EXIT
@@ -284,6 +286,7 @@ snapshot with another database's `-wal`, `-shm` or `-journal` files.
 (
   set -eu
   recovered=$(mktemp -d "$HOME/brain-restore.XXXXXXXX")
+  test -n "$backup_dir"
   tar -xzf "$backup_dir/vault.tar.gz" -C "$recovered"
   mv "$recovered/backup/index.db" "$recovered/vault/.vault/index.db"
   docker run --rm --user "$(id -u):$(id -g)" -v "$recovered/vault:/data/vault" \

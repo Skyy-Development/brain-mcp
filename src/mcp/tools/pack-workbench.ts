@@ -380,7 +380,7 @@ export function registerWorkbenchToolPack(ctx: ToolPackContext): void {
           del.deleted ? `MEDIA_DELETED [${del.id}]` : `MEDIA_NOT_FOUND [${del.id}]`,
           del, { status: del.deleted ? "ok" : "not_found" },
         );
-      });
+      }, args.max_tokens);
     },
   );
 }

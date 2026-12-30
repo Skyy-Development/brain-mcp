@@ -318,7 +318,12 @@ export async function attachMediaAsset(
   }
 
   const slug = slugify(title, 32);
-  const suffix = hash.slice(0, 8);
+  // Match the deduplication scope. Reusing an image in a second project
+  // or note must not replace the first row or share its deletable path.
+  const suffix = crypto.createHash("sha256")
+    .update(JSON.stringify([hash, project, noteId]))
+    .digest("hex")
+    .slice(0, 20);
   const id = `med-${slug}-${suffix}`;
   const ext = MIME_TO_EXT[detectedMime];
   const relPath = path.posix.join("04_ARTIFACTS", "media", `${id}${ext}`);

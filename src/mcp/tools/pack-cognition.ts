@@ -44,17 +44,17 @@ export function registerCognitionToolPack(ctx: ToolPackContext): void {
             `BRAIN GEN:${st.generation} | synapses:${st.totalSynapses} | clusters:${st.clusters.length} | last_sleep:${st.lastSleepAt ?? "never"}`,
             `TIERS long_term:${st.tiers.long_term} short_term:${st.tiers.short_term} working:${st.tiers.working} sensory:${st.tiers.sensory} dormant:${st.tiers.dormant}`,
           ];
-          if (st.topSynapses.length > 0) {
+          const topSynapses = st.topSynapses.slice(0, 8).map(
+            ({ noteA, noteB, weight, coActivations, promoted }) => ({ noteA, noteB, weight, coActivations, promoted }),
+          );
+          if (topSynapses.length > 0) {
             lines.push("STRONGEST HEBBIAN SYNAPSES:");
-            for (const s of st.topSynapses.slice(0, 8)) {
+            for (const s of topSynapses) {
               lines.push(
                 `- [${s.noteA}] <-> [${s.noteB}] (w:${s.weight.toFixed(2)} ×${s.coActivations}${s.promoted ? " promoted" : ""})`,
               );
             }
           }
-          const topSynapses = st.topSynapses.slice(0, 8).map(
-            ({ noteA, noteB, weight, coActivations, promoted }) => ({ noteA, noteB, weight, coActivations, promoted }),
-          );
           return {
             content: [{ type: "text", text: lines.join("\n") }],
             structuredContent: {
@@ -132,13 +132,14 @@ export function registerCognitionToolPack(ctx: ToolPackContext): void {
         if (!seeds.length && !args.query?.trim()) {
           throw new Error(`vault_evolve(action="activate") requires id or query.`);
         }
+        const limit = args.limit ?? 10;
         const hits = seeds.length ? engine.spreadActivate(seeds, {
           hops: args.hops === 1 ? 1 : 2,
-          limit: 25,
+          limit: limit + 1,
           project: args.project,
           allowCrossProject: args.allow_cross_project,
         }) : [];
-        const shown = hits.slice(0, args.limit ?? 10);
+        const shown = hits.slice(0, limit);
         const lines = shown.length ? [
           `ACTIVATION seeds:[${seeds.join(",")}] | activated:${shown.length}`,
           ...shown.map(

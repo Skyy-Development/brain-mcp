@@ -2,7 +2,7 @@ import { VaultMcpServer } from "./discovery.js";
 import { McpServer, ResourceTemplate } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import { applySecretPolicy } from "../core/security.js";
-import { estimateTokens } from "../core/tokens.js";
+import { estimateTokens, truncateToTokenBudget } from "../core/tokens.js";
 import { errorInfo, noteSource, readNotes } from "./results.js";
 import { DELIVERY_STAGES, NOTE_STATUSES, NOTE_TYPES } from "../core/types.js";
 import { checkRepoHeadChanged } from "../store/code-memory.js";
@@ -74,14 +74,6 @@ export function formatActivityLog(ev: VaultActivityEvent): string {
 function summarizeFirstLine(text: string, maxLen = 96): string {
   const first = (text.split("\n")[0] ?? "").trim();
   return first.length > maxLen ? `${first.slice(0, maxLen - 1)}…` : first;
-}
-
-function toToolError(err: unknown) {
-  const msg = err instanceof Error ? err.message : String(err);
-  return {
-    isError: true,
-    content: [{ type: "text" as const, text: `ERROR: ${msg}` }],
-  };
 }
 
 const REFRESH_PING_COOLDOWN_MS = 30_000;
@@ -267,7 +259,9 @@ export function createVaultMcpServer(
       const withRefresh = maybeAttachRefreshRequest(action, cleanRes);
       const res = budget !== undefined && estimateTokens(firstTextBlock(withRefresh)) > budget
         ? cleanRes : withRefresh;
-      const fullText = firstTextBlock(res);
+      const text = firstTextBlock(res);
+      const bounded = budget === undefined ? undefined : truncateToTokenBudget(text, budget);
+      const fullText = bounded?.text ?? text;
       emit({
         kind: "tool",
         action,
@@ -280,19 +274,27 @@ export function createVaultMcpServer(
       });
       return {
         ...res,
+        content: bounded?.truncated
+          ? res.content.map((block) => block.type === "text" ? { ...block, text: fullText } : block)
+          : res.content,
         structuredContent: {
           status: res.isError ? "error" : "ok",
           provenance: { tool: action },
           truncated: false,
           ...res.structuredContent,
-          ...(budget !== undefined ? { tokensServed: estimateTokens(fullText) } : {}),
+          ...(bounded && { tokensServed: bounded.keptTokens }),
+          ...(bounded?.truncated && { truncated: true }),
         },
       };
     } catch (err) {
-      const errRes = {
-        ...toToolError(err),
+      const error = errorInfo(err);
+      const bounded = truncateToTokenBudget(`ERROR: ${error.message}`, budget ?? 1200);
+      const errRes: ToolTextResult = {
+        isError: true,
+        content: [{ type: "text", text: bounded.text }],
         structuredContent: {
-          status: "error", provenance: { tool: action }, error: errorInfo(err), truncated: false,
+          status: "error", provenance: { tool: action }, error,
+          truncated: bounded.truncated, tokensServed: bounded.keptTokens,
         },
       };
       emit({
@@ -360,7 +362,11 @@ export function createVaultMcpServer(
             scope: res.scope,
             status: res.includedIds.length || res.includedFacts.length ? "ok" : "no_match",
             includedIds: res.includedIds,
-            facts: res.includedFacts.map(({ id, sourceNote, commitSha, stage }) => ({ id, sourceNote, commitSha, stage })),
+            notes: res.includedNotes,
+            facts: res.includedFacts.map(({ id, entity, fact, sourceNote, commitSha, stage }) => ({
+              id, entity, sourceNote, commitSha, stage,
+              ...(res.text.includes(fact) ? { fact } : { truncated: true }),
+            })),
             truncated: res.truncated,
           },
         };

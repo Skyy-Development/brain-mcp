@@ -45,11 +45,13 @@ describe("Retrieval and output limits", () => {
   let root: string;
   beforeEach(() => {
     root = fs.mkdtempSync(path.join(os.tmpdir(), "vault-retrieval-"));
+    vi.stubEnv("VAULT_EMBEDDINGS", "none");
     engine = new VaultEngine(root);
     engine.config.autoRegenIndex = false;
     engine.config.secretPolicy = "block";
   });
   afterEach(() => {
+    vi.unstubAllEnvs();
     engine.close();
     fs.rmSync(root, { recursive: true, force: true });
   });
@@ -162,6 +164,11 @@ describe("Retrieval and output limits", () => {
             content: expect.stringContaining("Version two") },
         ],
       });
+      const brief = await client.callTool({ name: "vault_brief", arguments: { budget_tokens: 400 } });
+      expect(brief.structuredContent).toMatchObject({
+        status: "ok",
+        notes: expect.arrayContaining([expect.objectContaining({ id: newer.id, path: newer.path, rev: 2 })]),
+      });
       const future = await client.callTool({
         name: "vault_read", arguments: { id: older.id, level: "full", if_changed_since_rev: 9 },
       });
@@ -174,7 +181,7 @@ describe("Retrieval and output limits", () => {
       });
       expect(small.structuredContent).toMatchObject({ status: "partial", truncated: true });
       expect(estimateTokens((small.content as { text: string }[])[0]!.text)).toBeLessThanOrEqual(100);
-      expect(small.structuredContent?.items).toHaveLength(10);
+      expect(small.structuredContent).toHaveProperty("items.length", 10);
 
       const search = await client.callTool({
         name: "vault_search", arguments: { query: "version", exclude_ids: [older.id], mode: "fts" },
@@ -185,6 +192,7 @@ describe("Retrieval and output limits", () => {
       });
       const empty = await client.callTool({ name: "vault_search", arguments: { query: "unmatched", mode: "fts" } });
       expect(empty.structuredContent).toMatchObject({ status: "no_match", hits: [] });
+      expect(() => engine.search({ query: "version", mode: "semantic" })).toThrow(/searchHybrid/);
       const disabled = await client.callTool({ name: "vault_search", arguments: { query: "original", mode: "semantic" } });
       expect(disabled.isError).toBe(true);
       expect(disabled.structuredContent).toMatchObject({ status: "error", error: { code: "EMBEDDINGS_DISABLED" } });

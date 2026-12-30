@@ -243,6 +243,9 @@ export interface SearchResultSet {
 
 export function searchVaultNotes(db: DatabaseSync, opts: SearchOptions): SearchResultSet {
   const mode = opts.mode ?? "fts";
+  if (mode === "semantic") {
+    throw new Error('Semantic queries require the asynchronous VaultEngine.searchHybrid() method.');
+  }
   const limit = Math.max(1, Math.min(50, opts.limit ?? 10));
   const excludeSet = new Set(opts.excludeIds ?? []);
   const rawQueryTrim = opts.query.trim();
@@ -341,48 +344,42 @@ export function searchVaultNotes(db: DatabaseSync, opts: SearchOptions): SearchR
   }
 
   let totalMatched = 0;
-  const runFts = (matchExpr: string): Array<RawNoteRow & { bm25_score: number; snippet_text: string }> => {
+  const runFts = (matchExpr: string): Array<RawNoteRow & { relevance: number; snippet_text: string }> => {
     if (!matchExpr) return [];
     const { clauses, params } = buildFilterClauses("n");
     const extraWhere = clauses.length > 0 ? `AND ${clauses.join(" AND ")}` : "";
-    const fetchCap = limit + 6;
-
-    // Compute BM25 + LIMIT before snippet extraction so SQLite only scans top-K docs
+    // Count and rank the same filtered snapshot. Apply lifecycle scores
+    // before LIMIT so only the returned rows need snippet extraction.
     const sql = `
-      WITH top_hits AS (
+      WITH matches AS MATERIALIZED (
         SELECT
           notes_fts.rowid AS fts_rowid,
           n.id AS matched_id,
-          bm25(notes_fts, 0.0, 6.0, 4.0, 4.0, 3.0, 2.0, 1.0) AS bm25_score
+          (0.1 - bm25(notes_fts, 0.0, 6.0, 4.0, 4.0, 3.0, 2.0, 1.0))
+            * CASE n.status WHEN 'evergreen' THEN 1.15 WHEN 'superseded' THEN 0.4 ELSE 1 END
+            * CASE WHEN n.type IN ('decision','project') THEN 1.1 ELSE 1 END AS relevance
         FROM notes_fts
         JOIN notes n ON n.id = notes_fts.note_id
         WHERE notes_fts MATCH ?
         ${extraWhere}
-        ORDER BY bm25_score ASC
-        LIMIT ?
+      ), top_hits AS (
+        SELECT * FROM matches ORDER BY relevance DESC LIMIT ?
       )
       SELECT
         n.*,
-        th.bm25_score,
+        th.relevance,
+        (SELECT COUNT(*) FROM matches) AS total,
         snippet(notes_fts, -1, '[', ']', '...', 18) AS snippet_text
       FROM top_hits th
       JOIN notes n ON n.id = th.matched_id
       JOIN notes_fts ON notes_fts.rowid = th.fts_rowid
       WHERE notes_fts MATCH ?
-      ORDER BY th.bm25_score ASC
+      ORDER BY th.relevance DESC
     `;
-    const matches = db.prepare(sql).all(matchExpr, ...params, fetchCap, matchExpr) as unknown as Array<
-      RawNoteRow & { bm25_score: number; snippet_text: string }
+    const matches = db.prepare(sql).all(matchExpr, ...params, mode === "hybrid" ? limit + 6 : limit, matchExpr) as unknown as Array<
+      RawNoteRow & { relevance: number; snippet_text: string; total: number }
     >;
-    // Keep expensive snippet extraction bounded while reporting the true count.
-    totalMatched = matches.length;
-    if (matches.length === fetchCap) {
-      const row = db.prepare(
-        `SELECT count(*) AS total FROM notes_fts JOIN notes n ON n.id = notes_fts.note_id
-         WHERE notes_fts MATCH ? ${extraWhere}`,
-      ).get(matchExpr, ...params) as { total: number };
-      totalMatched = row.total;
-    }
+    totalMatched = matches[0]?.total ?? 0;
     return matches;
   };
 
@@ -400,7 +397,7 @@ export function searchVaultNotes(db: DatabaseSync, opts: SearchOptions): SearchR
     rows.map((r) => r.id),
   );
 
-  // Convert SQLite BM25 (more negative = better) into positive score with lifecycle boosts
+  // Hybrid lexical results also reward matching tags.
   const queryTerms = new Set(
     opts.query
       .toLowerCase()
@@ -410,12 +407,7 @@ export function searchVaultNotes(db: DatabaseSync, opts: SearchOptions): SearchR
 
   const scored: SearchHit[] = rows.map((r) => {
     const tags = tagsMap.get(r.id) ?? [];
-    const baseBm25 = Math.abs(r.bm25_score);
     let boost = 1.0;
-
-    if (r.status === "evergreen") boost *= 1.15;
-    if (r.type === "decision" || r.type === "project") boost *= 1.1;
-    if (r.status === "superseded") boost *= 0.4;
     if (mode === "hybrid") {
       const tagMatches = tags.filter((t) => queryTerms.has(t)).length;
       boost *= 1 + tagMatches * 0.2;
@@ -424,7 +416,7 @@ export function searchVaultNotes(db: DatabaseSync, opts: SearchOptions): SearchR
     const cleanSnippet = (r.snippet_text || r.tldr).replace(/\s+/g, " ").trim();
     return {
       note: mapNoteRow(r, tags),
-      score: Math.round((baseBm25 + 0.1) * boost * 100) / 100,
+      score: Math.round(r.relevance * boost * 100) / 100,
       snippet: cleanSnippet,
     };
   });
