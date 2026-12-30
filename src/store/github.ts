@@ -631,17 +631,61 @@ export async function fetchGitHubRepoSnapshot(
   }
 
   // 5. Full SHA-pinned tarball download (pinned strictly to `headSha`, never floating branch!)
-  const tarUrl = `${apiBase}/repos/${encodeURIComponent(parsed.owner)}/${encodeURIComponent(parsed.repo)}/tarball/${encodeURIComponent(headSha)}`;
+  const files = await fetchGitHubTarballAtSha(parsed, headSha, opts);
+  apiCalls++;
+
+  return {
+    repo: parsed,
+    branch,
+    isPrivate,
+    mode: "tarball",
+    headSha,
+    headVerified: true,
+    fallbackReason,
+    files,
+    removedFiles: [],
+    commits,
+    apiCalls,
+  };
+}
+
+/**
+ * Downloads and verifies a GitHub repository tarball pinned strictly to a 40-char commit SHA.
+ */
+export async function fetchGitHubTarballAtSha(
+  parsed: ParsedGitHubRepo,
+  commitSha: string,
+  opts?: { token?: string; apiBase?: string },
+): Promise<GitHubExtractedFile[]> {
+  const sha = commitSha.trim().toLowerCase();
+  if (!FULL_SHA_RE.test(sha)) {
+    throw new Error(`fetchGitHubTarballAtSha requires a 40-char commit SHA, got "${commitSha}".`);
+  }
+  const { token, apiBase } = getGitHubConfig(opts);
+  const repoLabel = `${parsed.owner}/${parsed.repo}`;
+  const tarUrl = `${apiBase}/repos/${encodeURIComponent(parsed.owner)}/${encodeURIComponent(parsed.repo)}/tarball/${encodeURIComponent(sha)}`;
   const tarRes = await fetchWithTimeout(
     tarUrl,
     { headers: buildHeaders(token), redirect: "follow" },
     60_000,
   );
-  apiCalls++;
   if (!tarRes.ok) {
     const body = redactSecret((await tarRes.text().catch(() => "")).slice(0, 200), token);
+    if (tarRes.status === 401) {
+      throw new Error(
+        `GitHub API 401 Unauthorized for ${repoLabel}. Check GITHUB_TOKEN / VAULT_GITHUB_TOKEN in .env.`,
+      );
+    }
+    if (tarRes.status === 403) {
+      const rem = tarRes.headers.get("x-ratelimit-remaining");
+      const hint =
+        rem === "0"
+          ? "GitHub API rate limit reached — set GITHUB_TOKEN / VAULT_GITHUB_TOKEN in .env for 5,000 req/hr."
+          : "Missing repository access — set GITHUB_TOKEN / VAULT_GITHUB_TOKEN in .env with Contents: Read scope.";
+      throw new Error(`GitHub API 403 Forbidden for ${repoLabel}. ${hint}`);
+    }
     throw new Error(
-      `GitHub tarball download failed (HTTP ${tarRes.status}) for ${repoLabel}@${headSha.slice(0, 7)}: ${body}`,
+      `GitHub tarball download failed (HTTP ${tarRes.status}) for ${repoLabel}@${sha.slice(0, 7)}: ${body}`,
     );
   }
   const contentLen = Number.parseInt(tarRes.headers.get("content-length") ?? "0", 10);
@@ -654,21 +698,81 @@ export async function fetchGitHubRepoSnapshot(
   }
 
   const extracted = extractTarGzEntries(gzBuf);
-  verifyTarballMatchesSha(extracted.rootPrefix, headSha);
+  verifyTarballMatchesSha(extracted.rootPrefix, sha);
+  return extracted.files;
+}
 
-  return {
-    repo: parsed,
-    branch,
-    isPrivate,
-    mode: "tarball",
-    headSha,
-    headVerified: true,
-    fallbackReason,
-    files: extracted.files,
-    removedFiles: [],
-    commits,
-    apiCalls,
-  };
+/**
+ * Fetches commit history anchored strictly at a 40-char commit SHA (never newer commits on main),
+ * enriching the top 10 commits with changed file paths best-effort.
+ */
+export async function fetchGitHubCommitsAtSha(
+  parsed: ParsedGitHubRepo,
+  commitSha: string,
+  opts?: { limit?: number; token?: string; apiBase?: string },
+): Promise<GitHubFetchedCommit[]> {
+  const sha = commitSha.trim().toLowerCase();
+  if (!FULL_SHA_RE.test(sha)) {
+    throw new Error(`fetchGitHubCommitsAtSha requires a 40-char commit SHA, got "${commitSha}".`);
+  }
+  const { token, apiBase } = getGitHubConfig(opts);
+  const repoLabel = `${parsed.owner}/${parsed.repo}`;
+  const maxCommits = Math.max(1, Math.min(300, opts?.limit ?? 50));
+
+  const rawCommits: Array<{
+    sha: string;
+    commit?: {
+      message?: string;
+      author?: { name?: string; date?: string };
+    };
+    author?: { login?: string } | null;
+  }> = [];
+
+  const pages = Math.ceil(maxCommits / 100);
+  for (let page = 1; page <= pages; page++) {
+    const perPage = Math.min(100, maxCommits - rawCommits.length);
+    const batch = await githubJson<typeof rawCommits>(
+      `${apiBase}/repos/${encodeURIComponent(parsed.owner)}/${encodeURIComponent(parsed.repo)}/commits?sha=${encodeURIComponent(sha)}&per_page=${perPage}&page=${page}`,
+      token,
+      repoLabel,
+    );
+    rawCommits.push(...batch);
+    if (batch.length < perPage) break;
+  }
+
+  const commits: GitHubFetchedCommit[] = rawCommits.slice(0, maxCommits).map((c) => {
+    const msg = c.commit?.message ?? "";
+    const subject = (msg.split(/\r?\n/)[0] ?? "").trim();
+    return {
+      sha: c.sha,
+      shortSha: c.sha.slice(0, 7),
+      author: c.commit?.author?.name || c.author?.login || "unknown",
+      committedAt: c.commit?.author?.date || "",
+      subject,
+      files: [],
+    };
+  });
+
+  const enrichTargets = commits.slice(0, 10);
+  if (enrichTargets.length > 0) {
+    await runPool(enrichTargets, 6, async (c) => {
+      try {
+        const detail = await githubJson<{ files?: Array<{ filename?: string }> }>(
+          `${apiBase}/repos/${encodeURIComponent(parsed.owner)}/${encodeURIComponent(parsed.repo)}/commits/${encodeURIComponent(c.sha)}`,
+          token,
+          repoLabel,
+          15_000,
+        );
+        c.files = (detail.files ?? [])
+          .map((f) => f.filename?.replace(/\\/g, "/"))
+          .filter((f): f is string => Boolean(f));
+      } catch {
+        // Non-fatal: commit SHA/subject/date remain available
+      }
+    });
+  }
+
+  return commits;
 }
 
 /**
@@ -758,6 +862,9 @@ export async function resolveGitHubRefSha(
     );
   }
 
+  if (FULL_SHA_RE.test(targetRef) && targetRef.toLowerCase() !== commitSha) {
+    throw new Error(`GitHub resolved a different commit for exact SHA "${targetRef}" in ${repoLabel}: ${commitSha}.`);
+  }
   return { commitSha, ref: targetRef };
 }
 
@@ -838,7 +945,7 @@ export async function fetchGitHubFileContent(
 export async function fetchGitHubRepoTree(
   parsed: ParsedGitHubRepo,
   opts?: { ref?: string; prefix?: string; limit?: number; token?: string; apiBase?: string },
-): Promise<{ ref: string; commitSha: string; paths: string[]; truncated: boolean }> {
+): Promise<{ ref: string; commitSha: string; paths: string[]; total: number; truncated: boolean }> {
   const { token, apiBase } = getGitHubConfig(opts);
   const repoLabel = `${parsed.owner}/${parsed.repo}`;
   const { ref, commitSha } = await resolveGitHubRefSha(parsed, opts?.ref, opts);
@@ -856,15 +963,13 @@ export async function fetchGitHubRepoTree(
   const prefix = (opts?.prefix ?? "").trim().replace(/\\/g, "/").replace(/^(?:\.\/|\/)+/, "");
   const limit = Math.max(1, Math.min(500, opts?.limit ?? 200));
   const paths: string[] = [];
-  let hitLimit = false;
+  let total = 0;
   for (const item of tree.tree ?? []) {
     if (item.type !== "blob" || !item.path) continue;
     if (prefix && !item.path.startsWith(prefix)) continue;
-    if (paths.length >= limit) {
-      hitLimit = true;
-      break;
-    }
-    paths.push(item.path);
+    total++;
+    if (paths.length < limit) paths.push(item.path);
   }
-  return { ref, commitSha, paths, truncated: Boolean(tree.truncated) || hitLimit };
+  // With a truncated provider response, total is an observed lower bound.
+  return { ref, commitSha, paths, total, truncated: Boolean(tree.truncated) || total > limit };
 }

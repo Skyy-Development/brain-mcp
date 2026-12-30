@@ -42,11 +42,18 @@ export interface CrawlVisitedNode {
 export interface CrawlFrontierNode {
   id: string;
   title: string;
-  fromId: string;
-  via: CrawlEdgeKind;
+  fromId: string | null;
+  via: CrawlEdgeKind | "seed";
   depth: number;
   score: number;
 }
+
+export type CrawlStopReason =
+  | "complete"
+  | "no_match"
+  | "node_limit_reached"
+  | "edge_limit_reached"
+  | "token_budget_truncated";
 
 export interface CrawlTrace {
   agentId: string;
@@ -85,14 +92,21 @@ export interface CrawlResult {
   goal: string;
   strategy: CrawlStrategy;
   visited: CrawlVisitedNode[];
+  /** Best-depth provenance over evaluated edges; trace.steps preserves visit order. */
   steps: CrawlStep[];
   frontier: CrawlFrontierNode[];
   trace: CrawlTrace;
   text: string;
   truncated: boolean;
+  stopReason: CrawlStopReason;
+  stopReasons: CrawlStopReason[];
+  traversalTruncated: boolean;
+  outputTruncated: boolean;
+  frontierCount: number;
+  limits: { maxDepth: number; maxNodes: number; maxEdgesVisited: number; budgetTokens: number };
   tokensServed: number;
   baselineTokens: number;
-  edgesEvaluated?: number;
+  edgesEvaluated: number;
   durationMs: number;
 }
 
@@ -111,6 +125,21 @@ interface QueueEntry {
   depth: number;
   score: number;
   seq: number;
+}
+
+type PathEntry = Omit<QueueEntry, "seq">;
+
+/** Prefer depth first, then the actual hop score, then stable source identity. */
+function betterPath(candidate: PathEntry, existing?: PathEntry): boolean {
+  if (!existing) return true;
+  if (candidate.depth !== existing.depth) return candidate.depth < existing.depth;
+  if (candidate.score !== existing.score) return candidate.score > existing.score;
+  return (candidate.fromId ?? "").localeCompare(existing.fromId ?? "") < 0;
+}
+
+function boundedInt(input: number | undefined, fallback: number, min: number, max: number): number {
+  const n = typeof input === "number" && Number.isFinite(input) ? Math.floor(input) : fallback;
+  return Math.max(min, Math.min(max, n));
 }
 
 const SYSTEM_NOTE_IDS = new Set(["idx-master", "idx-facts"]);
@@ -146,14 +175,15 @@ export function crawlVaultBrain(engine: VaultEngine, opts: CrawlOptions): CrawlR
   const start = performance.now();
   const db = engine.vdb.db;
   const strategy: CrawlStrategy = opts.strategy ?? "best_first";
-  const maxDepth = Math.max(1, Math.min(6, opts.maxDepth ?? 3));
-  const maxNodes = Math.max(1, Math.min(40, opts.maxNodes ?? 12));
-  const maxEdgesVisited = Math.max(1, opts.maxEdgesVisited ?? Math.max(maxNodes * 16, 200));
+  const maxDepth = boundedInt(opts.maxDepth, 3, 1, 6);
+  const maxNodes = boundedInt(opts.maxNodes, 12, 1, 40);
+  const maxEdgesVisited = boundedInt(opts.maxEdgesVisited, Math.max(maxNodes * 16, 200), 1, 2000);
   const includeSynapses = opts.includeSynapses ?? true;
   const includeImplicit = opts.includeImplicit ?? true;
   const allowCrossProject = opts.allowCrossProject ?? false;
   const learn = opts.learn ?? true;
-  const budgetTokens = Math.max(200, Math.min(4000, opts.budgetTokens ?? 1200));
+  const budgetTokens = boundedInt(opts.budgetTokens, 1200, 200, 4000);
+  const limits = { maxDepth, maxNodes, maxEdgesVisited, budgetTokens };
   const goal = (opts.query ?? "").trim();
   const normProject = normalizeProjectSlug(opts.project);
   const agentId = (opts.agentId ?? "agent").trim() || "agent";
@@ -190,6 +220,12 @@ export function crawlVaultBrain(engine: VaultEngine, opts: CrawlOptions): CrawlR
       },
       text: bounded.text,
       truncated: bounded.truncated,
+      stopReason: "no_match",
+      stopReasons: bounded.truncated ? ["no_match", "token_budget_truncated"] : ["no_match"],
+      traversalTruncated: false,
+      outputTruncated: bounded.truncated,
+      frontierCount: 0,
+      limits,
       tokensServed: bounded.keptTokens,
       baselineTokens: bounded.keptTokens,
       edgesEvaluated: 0,
@@ -204,6 +240,9 @@ export function crawlVaultBrain(engine: VaultEngine, opts: CrawlOptions): CrawlR
     if (!explicitSeed) {
       throw new Error(`Crawl seed note not found: "${opts.seedId}".`);
     }
+    if (explicitSeed.isArchived || explicitSeed.status === "archived" || explicitSeed.status === "superseded" || SYSTEM_NOTE_IDS.has(explicitSeed.id)) {
+      return makeNoMatch(`Seed note [${explicitSeed.id}] is not eligible for active-memory crawl.`);
+    }
     const seedProj = normalizeProjectSlug(explicitSeed.project);
     if (normProject && !allowCrossProject && seedProj !== normProject) {
       return makeNoMatch(
@@ -216,6 +255,7 @@ export function crawlVaultBrain(engine: VaultEngine, opts: CrawlOptions): CrawlR
   const effectiveProject = allowCrossProject
     ? null
     : normProject ?? (explicitSeed ? normalizeProjectSlug(explicitSeed.project) : null);
+  const scoped = !allowCrossProject && Boolean(normProject || explicitSeed);
 
   const activeNotes = listAllNotes(db, {
     project: effectiveProject ?? undefined,
@@ -223,14 +263,13 @@ export function crawlVaultBrain(engine: VaultEngine, opts: CrawlOptions): CrawlR
   }).filter(
     (n) =>
       !SYSTEM_NOTE_IDS.has(n.id) &&
+      n.status !== "archived" &&
       n.status !== "superseded" &&
-      (!effectiveProject || normalizeProjectSlug(n.project) === effectiveProject),
+      (!scoped || normalizeProjectSlug(n.project) === effectiveProject),
   );
 
   const noteMap = new Map<string, NoteRecord>(activeNotes.map((n) => [n.id, n]));
-  if (explicitSeed && !noteMap.has(explicitSeed.id)) {
-    noteMap.set(explicitSeed.id, explicitSeed);
-  }
+  if (explicitSeed && !noteMap.has(explicitSeed.id)) return makeNoMatch("Seed note is outside active crawl scope.");
   const memMap = getMemoryStateMap(db);
 
   // Query relevance scores + matched snippets (pure FTS5 + lexical boost)
@@ -261,8 +300,13 @@ export function crawlVaultBrain(engine: VaultEngine, opts: CrawlOptions): CrawlR
   // Build weighted adjacency list across links + Hebbian synapses + implicit bridges
   // noteMap already enforces the project boundary for ALL edge kinds when !allowCrossProject.
   const adj = new Map<string, AdjEdge[]>();
-  const pushEdge = (from: string, edge: AdjEdge) => {
-    if (from === edge.to || !noteMap.has(from) || !noteMap.has(edge.to)) return;
+  const pushEdge = (from: string, edge: AdjEdge): boolean => {
+    if (from === edge.to || !noteMap.has(from) || !noteMap.has(edge.to)) return false;
+    // Even an unscoped query cannot implicitly cross project boundaries:
+    // multiple seeds may reside in different projects, but their walks stay separate.
+    if (!allowCrossProject && normalizeProjectSlug(noteMap.get(from)!.project) !== normalizeProjectSlug(noteMap.get(edge.to)!.project)) {
+      return false;
+    }
     const list = adj.get(from) ?? [];
     const existing = list.find((e) => e.to === edge.to);
     if (existing) {
@@ -271,10 +315,11 @@ export function crawlVaultBrain(engine: VaultEngine, opts: CrawlOptions): CrawlR
         existing.weight = edge.weight;
         existing.label = edge.label;
       }
-      return;
+      return false;
     }
     list.push(edge);
     adj.set(from, list);
+    return true;
   };
 
   const linkRows = db
@@ -301,11 +346,14 @@ export function crawlVaultBrain(engine: VaultEngine, opts: CrawlOptions): CrawlR
     // Bridge sparsely linked notes via shared tags or shared project (capped to avoid dense hairballs)
     const byTag = new Map<string, string[]>();
     const byProj = new Map<string, string[]>();
+    const tagKey = (n: NoteRecord, tag: string) =>
+      JSON.stringify([allowCrossProject ? null : normalizeProjectSlug(n.project), tag]);
     for (const n of activeNotes) {
       for (const tg of n.tags) {
-        const list = byTag.get(tg) ?? [];
+        const key = tagKey(n, tg);
+        const list = byTag.get(key) ?? [];
         list.push(n.id);
-        byTag.set(tg, list);
+        byTag.set(key, list);
       }
       const nProj = normalizeProjectSlug(n.project);
       if (nProj) {
@@ -321,18 +369,17 @@ export function crawlVaultBrain(engine: VaultEngine, opts: CrawlOptions): CrawlR
       let added = 0;
 
       for (const tg of n.tags) {
-        for (const peerId of byTag.get(tg) ?? []) {
-          if (peerId === n.id || added >= 3) continue;
-          pushEdge(n.id, { to: peerId, via: "tag", weight: 0.45, label: `#${tg}` });
-          added++;
+        if (added >= 3) break;
+        for (const peerId of byTag.get(tagKey(n, tg)) ?? []) {
+          if (added >= 3) break;
+          if (pushEdge(n.id, { to: peerId, via: "tag", weight: 0.45, label: `#${tg}` })) added++;
         }
       }
       const nProj = normalizeProjectSlug(n.project);
       if (added < 2 && nProj) {
         for (const peerId of byProj.get(nProj) ?? []) {
-          if (peerId === n.id || added >= 3) continue;
-          pushEdge(n.id, { to: peerId, via: "project", weight: 0.35, label: `proj:${nProj}` });
-          added++;
+          if (added >= 3) break;
+          if (pushEdge(n.id, { to: peerId, via: "project", weight: 0.35, label: `proj:${nProj}` })) added++;
         }
       }
     }
@@ -391,9 +438,20 @@ export function crawlVaultBrain(engine: VaultEngine, opts: CrawlOptions): CrawlR
   const bestDepth = new Map<string, number>();
   const visitedById = new Map<string, CrawlVisitedNode>();
   const visited: CrawlVisitedNode[] = [];
-  const steps: CrawlStep[] = [];
-  const frontierBest = new Map<string, CrawlFrontierNode>();
+  const firstVisitSteps: CrawlStep[] = [];
+  // Record only incidences actually charged to the traversal budget. Canonical
+  // shortest-hop provenance below never consults an unevaluated edge.
+  const evaluatedAdj = new Map<string, Map<string, AdjEdge>>();
   let edgesEvaluated = 0;
+  let nodeLimitReached = false;
+  let edgeLimitReached = false;
+
+  const scoreForEdge = (edge: AdjEdge, target: NoteRecord, depth: number): number => {
+    const ret = memMap.get(target.id)?.retention ?? 0.8;
+    return Math.round(
+      ((edge.weight * (0.45 + relevanceOf(target) * 1.25 + ret * 0.2)) / (1 + 0.18 * depth)) * 1000,
+    ) / 1000;
+  };
 
   const popNext = (): QueueEntry | undefined => {
     if (queue.length === 0) return undefined;
@@ -414,7 +472,7 @@ export function crawlVaultBrain(engine: VaultEngine, opts: CrawlOptions): CrawlR
     return queue.splice(bestIdx, 1)[0];
   };
 
-  while (queue.length > 0 && visited.length < maxNodes) {
+  while (queue.length > 0) {
     const item = popNext()!;
     const prevDepth = bestDepth.get(item.id);
     if (prevDepth !== undefined && item.depth >= prevDepth) continue;
@@ -422,14 +480,21 @@ export function crawlVaultBrain(engine: VaultEngine, opts: CrawlOptions): CrawlR
     const note = noteMap.get(item.id);
     if (!note) continue;
 
+    // At the node cap still process shallower rediscoveries of admitted nodes:
+    // they can repair provenance/frontier without admitting another unique node.
+    // Never mark an exactly-full, otherwise exhausted traversal as truncated.
+    if (prevDepth === undefined && visited.length >= maxNodes) {
+      nodeLimitReached = true;
+      continue;
+    }
+
     bestDepth.set(item.id, item.depth);
-    frontierBest.delete(item.id);
 
     if (prevDepth === undefined) {
       const stepNum = visited.length + 1;
       const mem = memMap.get(note.id);
 
-      steps.push({
+      firstVisitSteps.push({
         step: stepNum,
         fromId: item.fromId,
         toId: note.id,
@@ -456,36 +521,31 @@ export function crawlVaultBrain(engine: VaultEngine, opts: CrawlOptions): CrawlR
       };
       visited.push(nodeRecord);
       visitedById.set(note.id, nodeRecord);
-    } else {
-      // Rediscovered at a strictly shallower depth: update recorded depth and re-expand neighbors
-      const existing = visitedById.get(item.id);
-      if (existing) {
-        existing.depth = item.depth;
-        existing.fromId = item.fromId;
-        existing.via = item.via;
-      }
     }
 
-    if (item.depth >= maxDepth || edgesEvaluated >= maxEdgesVisited) continue;
+    if (item.depth >= maxDepth) continue;
 
     const edges = adj.get(note.id) ?? [];
     const nextDepth = item.depth + 1;
     const scoredEdges: Array<{ edge: AdjEdge; target: NoteRecord; nextDepth: number; hopScore: number }> = [];
 
     for (const e of edges) {
-      if (edgesEvaluated >= maxEdgesVisited) break;
+      if (edgesEvaluated >= maxEdgesVisited) {
+        edgeLimitReached = true;
+        break;
+      }
       edgesEvaluated++;
+      let observed = evaluatedAdj.get(note.id);
+      if (!observed) {
+        observed = new Map();
+        evaluatedAdj.set(note.id, observed);
+      }
+      observed.set(e.to, e);
       const targetPrevDepth = bestDepth.get(e.to);
       if (targetPrevDepth !== undefined && nextDepth >= targetPrevDepth) continue;
       const target = noteMap.get(e.to);
       if (!target) continue;
-      const targetMem = memMap.get(e.to);
-      const ret = targetMem?.retention ?? 0.8;
-      const rel = relevanceOf(target);
-      const hopScore =
-        Math.round(
-          ((e.weight * (0.45 + rel * 1.25 + ret * 0.2)) / (1 + 0.18 * nextDepth)) * 1000,
-        ) / 1000;
+      const hopScore = scoreForEdge(e, target, nextDepth);
       scoredEdges.push({ edge: e, target, nextDepth, hopScore });
     }
 
@@ -503,33 +563,72 @@ export function crawlVaultBrain(engine: VaultEngine, opts: CrawlOptions): CrawlR
         score: se.hopScore,
         seq: seqCounter++,
       });
+    }
+  }
 
-      if (!bestDepth.has(se.target.id)) {
-        const prevF = frontierBest.get(se.target.id);
-        if (!prevF || se.hopScore > prevF.score) {
-          frontierBest.set(se.target.id, {
-            id: se.target.id,
-            title: se.target.title,
-            fromId: note.id,
-            via: se.edge.via,
-            depth: se.nextDepth,
-            score: se.hopScore,
-          });
-        }
+  // Derive canonical minimum-depth paths from the already evaluated graph.
+  // DFS may first discover a node through a longer route and hit the node cap
+  // before popping its direct route. A bounded second pass over observed edges
+  // fixes depth, parent, edge kind AND score together, without reading further
+  // edges or claiming routes through nodes the crawl never admitted.
+  const paths = new Map<string, PathEntry>();
+  const hopQueue: string[] = [];
+  for (const id of seedIds) {
+    const note = noteMap.get(id)!;
+    paths.set(id, {
+      id, fromId: null, via: "seed", edgeLabel: "seed", depth: 0,
+      score: Math.round((1 + relevanceOf(note)) * 1000) / 1000,
+    });
+    if (visitedById.has(id)) hopQueue.push(id);
+  }
+  for (let cursor = 0; cursor < hopQueue.length; cursor++) {
+    const from = hopQueue[cursor]!;
+    const parent = paths.get(from)!;
+    if (parent.depth >= maxDepth) continue;
+    for (const edge of evaluatedAdj.get(from)?.values() ?? []) {
+      const target = noteMap.get(edge.to)!;
+      const candidate: PathEntry = {
+        id: edge.to, fromId: from, via: edge.via, edgeLabel: edge.label,
+        depth: parent.depth + 1, score: scoreForEdge(edge, target, parent.depth + 1),
+      };
+      const existing = paths.get(edge.to);
+      if (!betterPath(candidate, existing)) continue;
+      paths.set(edge.to, candidate);
+      // Scores only affect final provenance; neighbors depend on depth, not
+      // their parent's score. Equal-depth improvements need no re-expansion.
+      if (visitedById.has(edge.to) && (!existing || candidate.depth < existing.depth)) {
+        hopQueue.push(edge.to);
       }
     }
   }
 
-  // Remaining unvisited frontier leads
-  const frontier = Array.from(frontierBest.values())
-    .filter((f) => !bestDepth.has(f.id))
-    .sort((a, b) => b.score - a.score)
-    .slice(0, 6);
+  const steps = firstVisitSteps.map((step) => {
+    const path = paths.get(step.toId);
+    if (!path) return step;
+    const node = visitedById.get(step.toId)!;
+    Object.assign(node, { depth: path.depth, fromId: path.fromId, via: path.via, score: path.score });
+    return {
+      ...step, depth: path.depth, fromId: path.fromId, via: path.via, score: path.score,
+      edgeLabel: path.edgeLabel,
+    };
+  });
+
+  const allFrontier = Array.from(paths.values())
+    .filter((path) => !visitedById.has(path.id))
+    .map(({ id, fromId, via, depth, score }) => ({
+      id, title: noteMap.get(id)!.title, fromId, via, depth, score,
+    }))
+    .sort((a, b) => b.score - a.score || a.depth - b.depth || a.id.localeCompare(b.id));
+  const frontier = allFrontier.slice(0, 6);
+  const traversalReasons: CrawlStopReason[] = [];
+  if (nodeLimitReached) traversalReasons.push("node_limit_reached");
+  if (edgeLimitReached) traversalReasons.push("edge_limit_reached");
 
   // Format crisp token-budgeted crawl digest
   const baselineTokens = visited.reduce((acc, v) => acc + v.tokenCount, 0);
   const lines: string[] = [
     `BRAIN_CRAWL agent:${agentId} | strategy:${strategy} | visited:${visited.length} | max_depth:${maxDepth}${effectiveProject ? ` | proj:${effectiveProject}` : ""}${goal ? ` | goal:"${goal}"` : ""}`,
+    `STOP: ${traversalReasons.length ? traversalReasons.join(", ") : "complete"} | nodes:${visited.length}/${maxNodes} | edges:${edgesEvaluated}/${maxEdgesVisited}`,
   ];
 
   lines.push(`TRAIL: ${visited.map((v) => `[${v.id}]`).join(" -> ")}`);
@@ -545,14 +644,17 @@ export function crawlVaultBrain(engine: VaultEngine, opts: CrawlOptions): CrawlR
   }
   if (frontier.length > 0) {
     lines.push(
-      `FRONTIER (${frontier.length} unvisited leads): ${frontier
-        .map((f) => `[${f.id}] (${f.via}<-${f.fromId})`)
+      `FRONTIER (${frontier.length}/${allFrontier.length} unvisited leads): ${frontier
+        .map((f) => `[${f.id}] (${f.fromId ? `${f.via}<-${f.fromId}` : "seed"})`)
         .join(", ")}`,
     );
   }
   lines.push(`NEXT: vault_crawl(seed_id="<frontier_id>", query="...") to go deeper, or vault_read(id, level="summary").`);
 
   const bounded = truncateToTokenBudget(lines.join("\n"), budgetTokens, "narrow max_nodes or raise budget_tokens");
+  const stopReasons = [...traversalReasons];
+  if (bounded.truncated) stopReasons.push("token_budget_truncated");
+  if (stopReasons.length === 0) stopReasons.push("complete");
   const durationMs = Math.round((performance.now() - start) * 100) / 100;
 
   recordTelemetry(db, {
@@ -580,7 +682,10 @@ export function crawlVaultBrain(engine: VaultEngine, opts: CrawlOptions): CrawlR
     seedIds,
     visitedIds: visited.map((v) => v.id),
     frontierIds: frontier.map((f) => f.id),
-    steps: steps.map((s) => ({
+    // The animation must reflect the actual chronological first visits,
+    // not a later-repaired shortest predecessor that may be visited after
+    // its child. Result.steps and Result.visited carry canonical provenance.
+    steps: firstVisitSteps.map((s) => ({
       from: s.fromId,
       to: s.toId,
       via: s.via,
@@ -598,7 +703,13 @@ export function crawlVaultBrain(engine: VaultEngine, opts: CrawlOptions): CrawlR
     frontier,
     trace,
     text: bounded.text,
-    truncated: bounded.truncated,
+    truncated: traversalReasons.length > 0 || bounded.truncated,
+    stopReason: stopReasons[0]!,
+    stopReasons,
+    traversalTruncated: traversalReasons.length > 0,
+    outputTruncated: bounded.truncated,
+    frontierCount: allFrontier.length,
+    limits,
     tokensServed: bounded.keptTokens,
     baselineTokens,
     edgesEvaluated,

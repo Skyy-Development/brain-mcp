@@ -155,6 +155,8 @@ export function listFacts(
     stage?: DeliveryStage;
     includeExpired?: boolean;
     commitOnly?: boolean;
+    /** Scope-only queries must exclude global facts before applying the limit. */
+    strictProject?: boolean;
     limit?: number;
   },
 ): FactRecord[] {
@@ -164,7 +166,10 @@ export function listFacts(
   if (!opts?.includeExpired) {
     clauses.push("valid_until IS NULL");
   }
-  if (opts?.project?.trim()) {
+  const strictProjectSlug = opts?.strictProject && opts.project?.trim()
+    ? slugify(opts.project.trim(), 48) : null;
+  if (strictProjectSlug) clauses.push("project IS NOT NULL");
+  if (opts?.project?.trim() && !opts.strictProject) {
     const normProject = slugify(opts.project.trim(), 48);
     clauses.push("(LOWER(project) = ? OR LOWER(project) = LOWER(?) OR project IS NULL)");
     params.push(normProject, opts.project.trim());
@@ -188,6 +193,8 @@ export function listFacts(
   const result: FactRecord[] = [];
   for (const row of rows.iterate(...params)) {
     const f = mapFact(row as unknown as RawFactRow);
+    if (strictProjectSlug &&
+        (!f.project?.trim() || slugify(f.project.trim(), 48) !== strictProjectSlug)) continue;
     if (terms.length) {
       const hay = `${f.entity} ${f.fact} ${f.stage} ${f.commitSha ?? ""}`.toLowerCase();
       if (!terms.some((t) => hay.includes(t))) continue;

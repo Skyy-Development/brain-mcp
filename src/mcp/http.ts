@@ -89,6 +89,24 @@ export async function startHttpMcpServer(
       res.setHeader("referrer-policy", "no-referrer");
       res.setHeader("content-security-policy", "frame-ancestors 'none'");
 
+      // An unauthenticated loopback server must not trust an arbitrary Host,
+      // proxy header or browser Origin. A reverse proxy must use authentication.
+      if (isLoopback && !auth.authRequired) {
+        const authority = (req.headers.host ?? "").toLowerCase();
+        const match = /^(?:127\.0\.0\.1|localhost|\[::1\])(?::(\d{1,5}))?$/.exec(authority);
+        if (!match || (match[1] !== undefined && Number(match[1]) > 65535)) {
+          sendJson(res, 403, { error: "Forbidden Host header (loopback only)" });
+          return;
+        }
+        // Native clients typically omit Origin; a same-origin Studio page is
+        // allowed. Reject cross-origin browser requests before any API routing.
+        const origin = req.headers.origin;
+        if (origin && origin.toLowerCase() !== `http://${authority}`) {
+          sendJson(res, 403, { error: "Forbidden Origin (loopback only)" });
+          return;
+        }
+      }
+
       // CORS only for /mcp & /oauth/* (keep /api/* same-origin unless allowed explicitly)
       const origin = req.headers.origin;
       const isMcpOrOAuth =
@@ -108,21 +126,6 @@ export async function startHttpMcpServer(
         res.writeHead(204);
         res.end();
         return;
-      }
-
-      // Loopback DNS-rebinding guard (relaxed when auth is enabled or behind trusted TLS tunnel/proxy)
-      const isProxied = Boolean(req.headers["x-forwarded-host"] || req.headers["cf-connecting-ip"]);
-      if (isLoopback && !auth.cfg.publicUrl && !auth.authRequired && !isProxied) {
-        const hostHeader = (req.headers.host ?? "").toLowerCase();
-        if (
-          hostHeader &&
-          !hostHeader.startsWith("127.0.0.1") &&
-          !hostHeader.startsWith("localhost") &&
-          !hostHeader.startsWith("[::1]")
-        ) {
-          sendJson(res, 403, { error: "Forbidden Host header (loopback only)" });
-          return;
-        }
       }
 
       // OAuth 2.1 discovery, registration, authorize & token endpoints
@@ -160,12 +163,12 @@ export async function startHttpMcpServer(
       }
 
       if (reqUrl.pathname === "/mcp" || reqUrl.pathname === "/mcp/") {
-        const retrySec = auth.isRateLimited(req);
-        if (retrySec > 0) {
-          auth.sendTooManyRequests(res, retrySec);
-          return;
-        }
         if (!auth.verifyRequestAuth(req)) {
+          const retrySec = auth.isRateLimited(req);
+          if (retrySec > 0) {
+            auth.sendTooManyRequests(res, retrySec);
+            return;
+          }
           auth.recordAuthFailure(req);
           const authKeys = ["authorization", "x-api-key", "bearer"].filter((k) => Boolean(req.headers[k]));
           emitActivity({
@@ -179,7 +182,8 @@ export async function startHttpMcpServer(
           auth.sendUnauthorized(res);
           return;
         }
-        auth.clearAuthFailures(req);
+        // A valid caller sharing a reverse-proxy connection should not be
+        // locked out, nor erase another caller's failure accounting.
         if (req.method === "POST") {
           const reqStart = performance.now();
           let parsedBody: unknown;
@@ -209,7 +213,17 @@ export async function startHttpMcpServer(
               : "batch";
 
           const authIdentity = auth.resolveRequestIdentity(req, isLoopback);
-          const mcpServer = createVaultMcpServer(engine, { onActivity: emitActivity, authIdentity });
+          const includeConnectInstructions = rpcMethod === "initialize" ||
+            (Array.isArray(parsedBody) && parsedBody.some(
+              (message: unknown) => message !== null && typeof message === "object" &&
+                "method" in message && message.method === "initialize",
+            ));
+          const params = !Array.isArray(parsedBody) && parsedBody !== null && typeof parsedBody === "object" && "params" in parsedBody
+            ? parsedBody.params : undefined;
+          const requestToolName = rpcMethod === "tools/call" && params !== null && typeof params === "object" &&
+            "name" in params && typeof params.name === "string" ? params.name : undefined;
+          const mcpServer = createVaultMcpServer(engine, { onActivity: emitActivity, authIdentity, includeConnectInstructions,
+            requestToolName, skipExtensionPacks: rpcMethod === "ping" });
           const transport = new StreamableHTTPServerTransport({
             sessionIdGenerator: undefined,
             enableJsonResponse: true,

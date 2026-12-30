@@ -1,5 +1,6 @@
 import crypto from "node:crypto";
 import type { IncomingMessage, ServerResponse } from "node:http";
+import { isIP } from "node:net";
 import { readRawBody } from "./http-body.js";
 
 const MAX_OAUTH_BODY_BYTES = 64 * 1024;
@@ -9,6 +10,7 @@ export interface HttpAuthConfig {
   publicUrl?: string; // e.g. https://vault.yourdomain.com
   adminPassword?: string;
   oauthSecret: string;
+  trustedProxyIps?: string[];
 }
 
 interface PendingAuthCode {
@@ -30,6 +32,21 @@ function timingSafeEqualStr(a: string, b: string): boolean {
   const bb = Buffer.from(b, "utf8");
   if (ba.length !== bb.length) return false;
   return crypto.timingSafeEqual(ba, bb);
+}
+
+function normalizeIp(raw: string): string | null {
+  const value = raw.trim().toLowerCase();
+  if (isIP(value) === 4) return value;
+  if (isIP(value) !== 6) return null;
+  let canonical: string;
+  try { canonical = new URL(`http://[${value}]`).hostname.slice(1, -1); }
+  catch { return null; }
+  const mapped = /^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(canonical);
+  if (mapped?.[1] && mapped[2]) {
+    const high = Number.parseInt(mapped[1], 16), low = Number.parseInt(mapped[2], 16);
+    return [high >> 8, high & 255, low >> 8, low & 255].join(".");
+  }
+  return canonical;
 }
 
 function base64UrlEncode(buf: Buffer | string): string {
@@ -73,6 +90,7 @@ export class McpAuthController {
   private readonly clients = new Map<string, RegisteredClient>();
   private readonly codes = new Map<string, PendingAuthCode>();
   private readonly failedAttempts = new Map<string, { count: number; resetAt: number }>();
+  private readonly trustedProxyIps: Set<string>;
 
   constructor(cfg?: Partial<HttpAuthConfig>) {
     const publicUrl = (cfg?.publicUrl ?? process.env.VAULT_PUBLIC_URL ?? "").replace(/\/+$/, "") || undefined;
@@ -84,7 +102,10 @@ export class McpAuthController {
       process.env.VAULT_OAUTH_SECRET ||
       crypto.createHash("sha256").update(adminPassword || apiKey || crypto.randomBytes(32)).digest("hex");
 
-    this.cfg = { apiKey, publicUrl, adminPassword, oauthSecret };
+    const trustedProxyIps = (cfg?.trustedProxyIps ?? (process.env.VAULT_TRUSTED_PROXY_IPS ?? "").split(","))
+      .map(normalizeIp).filter((value): value is string => value !== null);
+    this.trustedProxyIps = new Set(trustedProxyIps);
+    this.cfg = { apiKey, publicUrl, adminPassword, oauthSecret, trustedProxyIps };
   }
 
   get authRequired(): boolean {
@@ -174,15 +195,23 @@ export class McpAuthController {
   }
 
   private getClientIp(req: IncomingMessage): string {
-    const cf = req.headers["cf-connecting-ip"];
-    if (typeof cf === "string" && cf.trim()) return cf.trim();
+    const peer = normalizeIp(req.socket.remoteAddress ?? "") ?? "unknown";
+    if (!this.trustedProxyIps.has(peer)) return peer;
     const xff = req.headers["x-forwarded-for"];
-    if (typeof xff === "string" && xff.trim()) return xff.split(",")[0]!.trim();
-    return req.socket.remoteAddress ?? "unknown";
+    if (typeof xff !== "string") return peer;
+    // Walk the proxy chain from the authenticated socket peer toward the
+    // client. Never trust a client-supplied leftmost address or CF header.
+    const chain = xff.split(",").map(normalizeIp);
+    if (chain.some(ip => ip === null)) return peer;
+    for (let i = chain.length - 1; i >= 0; i--) {
+      const ip = chain[i];
+      if (ip && !this.trustedProxyIps.has(ip)) return ip;
+    }
+    return peer;
   }
 
   /**
-   * Sliding-window per-IP brute-force lockout (max 10 failed auth/login attempts per 10 min).
+   * Fixed-window per-IP brute-force lockout (max 10 failed auth/login attempts per 10 min).
    */
   isRateLimited(req: IncomingMessage): number {
     const ip = this.getClientIp(req);
@@ -200,7 +229,13 @@ export class McpAuthController {
     const now = Date.now();
     const cur = this.failedAttempts.get(ip);
     if (!cur || now > cur.resetAt) {
-      if (this.failedAttempts.size > 1000) this.failedAttempts.clear();
+      if (this.failedAttempts.size >= 1000) {
+        for (const [key, entry] of this.failedAttempts) if (now > entry.resetAt) this.failedAttempts.delete(key);
+        if (this.failedAttempts.size >= 1000) {
+          const oldest = this.failedAttempts.keys().next().value;
+          if (oldest !== undefined) this.failedAttempts.delete(oldest);
+        }
+      }
       this.failedAttempts.set(ip, { count: 1, resetAt: now + 10 * 60_000 });
     } else {
       cur.count++;

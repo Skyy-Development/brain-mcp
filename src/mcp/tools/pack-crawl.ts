@@ -23,6 +23,7 @@ export function registerCrawlToolPack(ctx: ToolPackContext): void {
         max_depth: z.number().int().min(1).max(6).optional(),
         max_nodes: z.number().int().min(1).max(40).optional(),
         include_synapses: z.boolean().optional(),
+        include_implicit: z.boolean().optional(),
         allow_cross_project: z.boolean().optional(),
         learn: z.boolean().optional(),
         max_edges_visited: z.number().int().min(10).max(2000).optional(),
@@ -51,6 +52,7 @@ export function registerCrawlToolPack(ctx: ToolPackContext): void {
           maxDepth: args.max_depth,
           maxNodes: args.max_nodes,
           includeSynapses: args.include_synapses,
+          includeImplicit: args.include_implicit,
           allowCrossProject: args.allow_cross_project,
           learn: args.learn,
           maxEdgesVisited: args.max_edges_visited,
@@ -62,6 +64,10 @@ export function registerCrawlToolPack(ctx: ToolPackContext): void {
           structuredContent: {
             status: res.visited.length ? "ok" : "no_match",
             truncated: res.truncated,
+            stopReason: res.stopReason,
+            stopReasons: res.stopReasons,
+            traversalTruncated: res.traversalTruncated,
+            outputTruncated: res.outputTruncated,
             tokensServed: res.tokensServed,
             data: {
               strategy: res.strategy,
@@ -69,11 +75,14 @@ export function registerCrawlToolPack(ctx: ToolPackContext): void {
               visitedIds: res.trace.visitedIds,
               frontierIds: res.trace.frontierIds,
               edgesEvaluated: res.edgesEvaluated,
+              frontierCount: res.frontierCount,
+              limits: res.limits,
+              provenanceScope: "evaluated_edges",
             },
           },
           _crawl: res.trace,
         };
-      }, args.budget_tokens);
+      }, { budget: args.budget_tokens ?? 1200, project: args.project });
     },
   );
 }

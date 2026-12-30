@@ -373,6 +373,12 @@ export async function handleWebStudioRoute(
         strategy,
         maxDepth: typeof body.maxDepth === "number" ? body.maxDepth : 3,
         maxNodes: typeof body.maxNodes === "number" ? body.maxNodes : 12,
+        maxEdgesVisited: typeof body.maxEdgesVisited === "number" ? body.maxEdgesVisited : undefined,
+        budgetTokens: typeof body.budgetTokens === "number" ? body.budgetTokens : undefined,
+        includeSynapses: typeof body.includeSynapses === "boolean" ? body.includeSynapses : undefined,
+        includeImplicit: typeof body.includeImplicit === "boolean" ? body.includeImplicit : undefined,
+        allowCrossProject: body.allowCrossProject === true,
+        learn: body.learn !== false,
         agentId: typeof body.agentId === "string" && body.agentId.trim() ? body.agentId.trim() : "studio-crawler",
       });
       onActivity({

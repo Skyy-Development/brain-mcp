@@ -24,6 +24,6 @@ export interface ToolPackContext {
     action: string,
     detail: string,
     fn: () => Promise<ToolTextResult> | ToolTextResult,
-    budget?: number,
+    budgetOrOpts?: number | { budget?: number; jsonOnly?: boolean; project?: string },
   ) => Promise<ToolTextResult>;
 }

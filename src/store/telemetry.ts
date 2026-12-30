@@ -38,34 +38,32 @@ export function getTelemetrySummary(
 
   const agg = db
     .prepare(
-      `SELECT
+      `WITH agg AS (SELECT
          COUNT(*) AS total_calls,
          COALESCE(SUM(tokens_served), 0) AS served,
          COALESCE(SUM(baseline_tokens), 0) AS baseline,
          COALESCE(AVG(latency_ms), 0) AS avg_ms,
          COALESCE(SUM(cache_hit), 0) AS cache_hits
        FROM telemetry
-       WHERE ts >= ?`,
+       WHERE ts >= ?)
+       SELECT agg.*,
+         COALESCE((SELECT latency_ms FROM telemetry WHERE ts >= ?
+           ORDER BY latency_ms ASC LIMIT 1
+           OFFSET (SELECT CAST(total_calls * 0.95 AS INTEGER) FROM agg)), 0) AS p95_ms
+       FROM agg`,
     )
-    .get(cutoff) as {
+    .get(cutoff, cutoff) as {
     total_calls: number;
     served: number;
     baseline: number;
     avg_ms: number;
     cache_hits: number;
+    p95_ms: number;
   };
-
-  const latencies = (
-    db
-      .prepare(
-        `SELECT latency_ms FROM telemetry WHERE ts >= ? ORDER BY latency_ms ASC`,
-      )
-      .all(cutoff) as Array<{ latency_ms: number }>
-  ).map((r) => r.latency_ms);
-
-  const p95Idx =
-    latencies.length > 0 ? Math.min(latencies.length - 1, Math.floor(latencies.length * 0.95)) : 0;
-  const p95LatencyMs = latencies[p95Idx] ?? 0;
+  // Computing the exact existing percentile within SQLite avoids allocating
+  // a JavaScript object for every 30-day telemetry row. Count and percentile
+  // also observe one SQL statement's snapshot, even during concurrent writes.
+  const p95LatencyMs = agg.p95_ms;
 
   const totalServed = Number(agg.served ?? 0);
   const totalBaseline = Number(agg.baseline ?? 0);

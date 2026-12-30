@@ -37,11 +37,11 @@ import type {
   TelemetrySummary,
   VaultConfig,
 } from "../core/types.js";
+import { hasIncompleteVaultRestore } from "./backup.js";
 import { VaultDatabase } from "./db.js";
 import {
   CognitiveTracker,
   getBrainEvolutionStatus,
-  getMemoryStateMap,
   listActiveSynapses,
   runSleepConsolidation,
   spreadActivation,
@@ -64,7 +64,9 @@ import {
 import {
   findNearDuplicateNote,
   getNoteByIdOrPath,
+  getNotesByIds,
   getNoteSections,
+  listBriefCandidates,
   listAllNotes,
   matchesNoteFilters,
   normalizeProjectSlug,
@@ -120,14 +122,65 @@ export interface BriefResult {
   text: string;
   includedIds: string[];
   includedNotes: Array<Pick<NoteRecord, "id" | "rev" | "title" | "path" | "type" | "contentHash">>;
+  omittedIds: string[];
   includedFacts: FactRecord[];
+  checkpoint?: { id: string; rev: number; commitSha?: string };
   tokensServed: number;
+  budgetTokens: number;
   baselineTokens: number;
   truncated: boolean;
+  stopReason: "complete" | "token_budget_exhausted" | "token_budget_truncated" | "no_match";
+}
+
+interface SearchDisplayMarker {
+  id: string;
+  rankLine: number;
+  rankPrefix: string;
+  snippetLine?: number;
+  snippetText?: string;
+}
+
+/** Count only the rank entries actually displayed, not IDs mentioned inside
+ * other snippets. Keep the library's full ranked hit list for callers while
+ * exposing an exact displayed subset to the budgeted MCP response.
+ */
+function boundSearchDisplay(lines: string[], markers: SearchDisplayMarker[], maxTokens: number) {
+  const starts: number[] = [];
+  let pos = 0;
+  for (const line of lines) {
+    starts.push(pos);
+    pos += line.length + 1;
+  }
+  const bounded = truncateToTokenBudget(lines.join("\n"), maxTokens, "narrow query or lower limit");
+  const displayedHitIds: string[] = [];
+  const displayedSnippetIds: string[] = [];
+  for (const marker of markers) {
+    if (!bounded.text.startsWith(marker.rankPrefix, starts[marker.rankLine])) continue;
+    displayedHitIds.push(marker.id);
+    if (marker.snippetLine !== undefined && marker.snippetText &&
+      bounded.text.startsWith(marker.snippetText, starts[marker.snippetLine])) {
+      displayedSnippetIds.push(marker.id);
+    }
+  }
+  // The numerator can only decrease, so this cannot increase the token cost
+  // under the calibrated estimator. No extra truncation of the final result.
+  const text = bounded.text.replace(/^(NO_MATCH \| )?HITS \d+\/(\d+)/, (_m, noMatch, total) =>
+    `${noMatch ?? ""}HITS ${displayedHitIds.length}/${total}`);
+  return {
+    ...bounded,
+    text,
+    keptTokens: estimateTokens(text),
+    displayedHitIds,
+    displayedSnippetIds,
+  };
 }
 
 export interface ReadResult {
-  status: "ok" | "not_modified";
+  status: "ok" | "not_modified" | "not_found" | "partial";
+  missingSections?: string[];
+  notFoundReason?: "SECTION_NOT_FOUND" | "LINE_RANGE_NOT_FOUND";
+  requestedRev?: number;
+  revisionMismatch?: boolean;
   note: NoteRecord;
   level: ReadLevel;
   sections: SectionRecord[];
@@ -149,6 +202,7 @@ export interface WriteResult {
 }
 
 export interface VaultStats {
+  project?: string | null;
   vaultRoot: string;
   dbPath: string;
   dbSizeBytes: number;
@@ -175,6 +229,9 @@ export class VaultEngine {
 
   constructor(explicitVaultRoot?: string) {
     this.config = loadVaultConfig(explicitVaultRoot);
+    if (hasIncompleteVaultRestore(this.config.vaultRoot)) {
+      throw new Error("Incomplete vault restore. Restore a verified backup into a fresh directory before initializing.");
+    }
     fs.mkdirSync(this.config.vaultRoot, { recursive: true });
     fs.mkdirSync(this.config.stateDir, { recursive: true });
     this.vdb = new VaultDatabase(this.config.dbPath);
@@ -306,19 +363,23 @@ export class VaultEngine {
     const picked: NoteRecord[] = [];
     const seen = new Set<string>(excludeSet);
 
-    const addCandidate = (n: NoteRecord | undefined) => {
-      if (!n || seen.has(n.id) || n.isArchived || n.status === "superseded") return;
+    const inScope = (n: NoteRecord, allowGlobal = false) =>
+      !normProject || normalizeProjectSlug(n.project) === normProject || (allowGlobal && n.project === null);
+    const addCandidate = (n: NoteRecord | undefined, allowGlobal = false) => {
+      if (!n || seen.has(n.id) || n.isArchived || n.status === "superseded" || !inScope(n, allowGlobal)) return;
       seen.add(n.id);
       picked.push(n);
     };
 
-    const activeNotes = listAllNotes(this.vdb.db, {
-      project: normProject,
-      includeArchived: false,
-    }).filter((n) => n.status !== "superseded");
+    const activeNotes = listBriefCandidates(this.vdb.db, normProject);
 
     // Put the current handoff ahead of verbose pinned notes and older context.
-    const checkpoint = activeNotes.find((n) => n.type === "checkpoint" && !seen.has(n.id));
+    const checkpointCandidate = activeNotes.find((n) => n.type === "checkpoint" && !seen.has(n.id));
+    const hydratedCheckpoint = checkpointCandidate
+      ? getNotesByIds(this.vdb.db, [checkpointCandidate.id]).get(checkpointCandidate.id)
+      : undefined;
+    const checkpoint = hydratedCheckpoint && inScope(hydratedCheckpoint) && !hydratedCheckpoint.isArchived &&
+      hydratedCheckpoint.status !== "superseded" && hydratedCheckpoint.type === "checkpoint" ? hydratedCheckpoint : undefined;
     addCandidate(checkpoint);
 
     // Always-on pinned core notes
@@ -329,15 +390,15 @@ export class VaultEngine {
           : "SELECT note_id FROM pins ORDER BY pinned_at DESC",
       )
       .all(...(normProject ? [normProject] : [])) as Array<{ note_id: string }>;
+    const pinnedNotes = getNotesByIds(this.vdb.db, pinnedRows.map((row) => row.note_id));
     for (const pr of pinnedRows) {
-      const pn = getNoteByIdOrPath(this.vdb.db, pr.note_id) ?? undefined;
-      if (pn && (!normProject || normalizeProjectSlug(pn.project) === normProject || pn.project === null)) {
-        addCandidate(pn);
-      }
+      const pn = pinnedNotes.get(pr.note_id);
+      addCandidate(pn, true);
     }
 
     // 1. Project overview first
-    addCandidate(activeNotes.find((n) => n.type === "project"));
+    const overview = activeNotes.find((n) => n.type === "project");
+    if (overview) addCandidate(getNotesByIds(this.vdb.db, [overview.id]).get(overview.id));
 
     // 3. Topic-matched FTS hits prioritized ahead of generic decisions when topic is set
     const topicSnippets = new Map<string, string>();
@@ -358,9 +419,10 @@ export class VaultEngine {
     // 4. Active decisions (top 4)
     const decisions = activeNotes
       .filter((n) => n.type === "decision")
-      .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
+      .sort((a, b) => b.updated_at.localeCompare(a.updated_at))
       .slice(0, 4);
-    for (const d of decisions) addCandidate(d);
+    const decisionNotes = getNotesByIds(this.vdb.db, decisions.filter((d) => !seen.has(d.id)).map((d) => d.id));
+    for (const d of decisions) addCandidate(decisionNotes.get(d.id));
 
     // 4b. Active bi-temporal atomic facts (ultra-dense ~10 tok/fact recall)
     const activeFacts = listFacts(this.vdb.db, {
@@ -381,34 +443,33 @@ export class VaultEngine {
     }
 
     // 5. Fill remaining high-value evergreen / long-term / recent notes (demoting dormant noise)
-    const memMap = getMemoryStateMap(this.vdb.db);
     const remaining = activeNotes
       .filter((n) => !seen.has(n.id))
       .sort((a, b) => {
-        const scoreOf = (n: NoteRecord) => {
-          const m = memMap.get(n.id);
-          const tierW = m?.memoryTier === "long_term" ? 3 : m?.memoryTier === "dormant" ? -2 : 1;
+        const scoreOf = (n: typeof a) => {
+          const tierW = n.memory_tier === "long_term" ? 3 : n.memory_tier === "dormant" ? -2 : 1;
           return tierW + (n.status === "evergreen" ? 1.5 : 0);
         };
         const diff = scoreOf(b) - scoreOf(a);
         if (diff !== 0) return diff;
-        return b.updatedAt.localeCompare(a.updatedAt);
+        return b.updated_at.localeCompare(a.updated_at);
       })
       .slice(0, 6);
-    for (const n of remaining) addCandidate(n);
+    const remainingNotes = getNotesByIds(this.vdb.db, remaining.map((n) => n.id));
+    for (const n of remaining) addCandidate(remainingNotes.get(n.id));
 
     // 6. Spreading Activation: pull up to 2 learned Hebbian associations within project scope
-    if (picked.length > 0) {
+    // The brief only uses associative (synaptic) hits. No learned synapses
+    // means no possible additional result, so avoid traversing explicit links.
+    if (picked.length > 0 && this.vdb.db.prepare("SELECT 1 FROM synapses WHERE weight >= 0.18 LIMIT 1").get()) {
       const assoc = spreadActivation(
         this.vdb.db,
         picked.slice(0, 3).map((n) => n.id),
         { hops: 1, limit: 3, project: normProject, allowCrossProject: !normProject },
       );
-      for (const a of assoc) {
-        if (a.via.startsWith("synapse(") && !seen.has(a.noteId)) {
-          addCandidate(getNoteByIdOrPath(this.vdb.db, a.noteId) ?? undefined);
-        }
-      }
+      const eligible = assoc.filter((a) => a.via.startsWith("synapse(") && !seen.has(a.noteId));
+      const associatedNotes = getNotesByIds(this.vdb.db, eligible.map((a) => a.noteId));
+      for (const a of eligible) addCandidate(associatedNotes.get(a.noteId));
     }
 
     const baselineTokens = picked.reduce((acc, n) => acc + n.tokenCount, 0);
@@ -426,9 +487,14 @@ export class VaultEngine {
       shortened ||= summary.truncated;
       return summary.text.replace(/\n/g, " ");
     };
+    // Carry the checkpoint identity separately from rendered prose so the MCP
+    // JSON budgeter can retain it even when low-priority context is omitted.
+    let checkpointRef: BriefResult["checkpoint"];
     if (checkpoint) {
-      const sha = [checkpoint.title, checkpoint.tldr, checkpoint.summary]
-        .join(" ").match(/\b[\da-f]{7,40}\b/i)?.[0];
+      const checkpointText = [checkpoint.title, checkpoint.tldr, checkpoint.summary].join(" ");
+      const sha = checkpointText.match(/\blast_reviewed_main:\s*([\da-f]{7,40})\b/i)?.[1]
+        ?? checkpointText.match(/\b[\da-f]{7,40}\b/i)?.[0];
+      checkpointRef = { id: checkpoint.id, rev: checkpoint.rev, ...(sha ? { commitSha: sha } : {}) };
       const ref = sha ? ` @${sha.slice(0, 12)}` : "";
       const summary = `${checkpoint.title} — ${checkpoint.tldr}`;
       lines.push(`CHECKPOINT [${checkpoint.id}]${ref} rev:${checkpoint.rev} ${compact(summary, Math.max(15, Math.floor(budget / 6)))}`);
@@ -507,6 +573,17 @@ export class VaultEngine {
       .filter((n) => bounded.text.includes(`[${n.id}]`))
       .map(({ id, path, title, type, rev, contentHash }) => ({ id, path, title, type, rev, contentHash }));
     const includedIds = includedNotes.map((n) => n.id);
+    const includedSet = new Set(includedIds);
+    const omittedIds = picked.filter((n) => !includedSet.has(n.id)).map((n) => n.id);
+    const truncated = shortened || bounded.truncated;
+    const stopReason: BriefResult["stopReason"] =
+      picked.length === 0 && fallbackFacts.length === 0
+        ? "no_match"
+        : omittedIds.length > 0
+          ? "token_budget_exhausted"
+          : truncated
+            ? "token_budget_truncated"
+            : "complete";
     if (opts.learn !== false && opts.agent !== "web-ui" && includedIds.length > 0) {
       this.cognition.recordActivation(
         this.vdb,
@@ -521,10 +598,14 @@ export class VaultEngine {
       text: bounded.text,
       includedIds,
       includedNotes,
+      omittedIds,
       includedFacts: fallbackFacts.filter((f) => bounded.text.includes(`[${f.id}]`)),
+      ...(checkpointRef ? { checkpoint: checkpointRef } : {}),
       tokensServed: bounded.keptTokens,
+      budgetTokens: budget,
       baselineTokens,
-      truncated: shortened || bounded.truncated,
+      truncated,
+      stopReason,
     };
   }
 
@@ -564,28 +645,34 @@ export class VaultEngine {
         : `HITS ${res.hits.length}/${res.totalMatched}${headerScope ? ` | ${headerScope}` : ""}`,
     ];
 
+    const displayMarkers: SearchDisplayMarker[] = [];
     if (res.hits.length === 0) {
       lines.push("No matching notes. Try broader terms, mode=\"tags\", or include_archived=true.");
     } else {
       res.hits.forEach((hit, idx) => {
         const n = hit.note;
         const tags = n.tags.length > 0 ? ` [${n.tags.slice(0, 4).join(",")}]` : "";
+        const rankPrefix = `${idx + 1}. [${n.id}]`;
+        const marker: SearchDisplayMarker = { id: n.id, rankLine: lines.length, rankPrefix };
+        displayMarkers.push(marker);
         lines.push(
-          `${idx + 1}. [${n.id}] ${n.title} (${n.type}|${n.status}|~${n.tokenCount}t|rev:${n.rev}|s:${hit.score})${tags}`,
+          `${rankPrefix} ${n.title} (${n.type}|${n.status}|~${n.tokenCount}t|rev:${n.rev}|s:${hit.score})${tags}`,
         );
+        if (depth === "snippets" && hit.snippet && hit.snippet === n.tldr) {
+          marker.snippetLine = lines.length;
+          marker.snippetText = `   tldr: ${n.tldr}`;
+        }
         lines.push(`   tldr: ${n.tldr}`);
         if (depth === "snippets" && hit.snippet && hit.snippet !== n.tldr) {
-          lines.push(`   hit: ${hit.snippet}`);
+          marker.snippetLine = lines.length;
+          marker.snippetText = `   hit: ${hit.snippet}`;
+          lines.push(marker.snippetText);
         }
       });
       lines.push(`NEXT: vault_read(id, level="summary") or vault_read(id, level="section", sections=["..."])`);
     }
 
-    const bounded = truncateToTokenBudget(
-      lines.join("\n"),
-      maxTokens,
-      "narrow query or lower limit",
-    );
+    const bounded = boundSearchDisplay(lines, displayMarkers, maxTokens);
 
     recordTelemetry(this.vdb.db, {
       tool: "vault_search",
@@ -597,6 +684,8 @@ export class VaultEngine {
 
     return {
       text: bounded.text,
+      displayedHitIds: bounded.displayedHitIds,
+      displayedSnippetIds: bounded.displayedSnippetIds,
       hits: res.hits,
       retrieval: { mode: opts.mode ?? "fts", vectors: false, graph: false },
       totalMatched: res.totalMatched,
@@ -755,8 +844,9 @@ export class VaultEngine {
         minSimilarity: mode === "semantic" ? 0.16 : 0.24,
       });
 
+      const vectorNotes = getNotesByIds(this.vdb.db, vecHits.map((vh) => vh.noteId));
       vecHits.forEach((vh, idx) => {
-        const note = getNoteByIdOrPath(this.vdb.db, vh.noteId);
+        const note = vectorNotes.get(vh.noteId);
         if (!note || !matchesNoteFilters(note, filterOpts)) return;
         // Pure semantic results expose cosine similarity, independent of
         // word overlap, BM25 and graph connectivity.
@@ -797,9 +887,12 @@ export class VaultEngine {
         .prepare(
           `SELECT target_id AS nid FROM links WHERE source_id = ? AND target_id IS NOT NULL
            UNION
-           SELECT source_id AS nid FROM links WHERE target_id = ?`,
+           SELECT source_id AS nid FROM links WHERE target_id = ?
+           ORDER BY nid LIMIT ?`,
         )
-        .all(seed.note.id, seed.note.id) as Array<{ nid: string }>;
+        .all(seed.note.id, seed.note.id, MAX_EXPANSION_EDGES - edgesVisited) as Array<{ nid: string }>;
+
+      const neighborNotes = getNotesByIds(this.vdb.db, neighbors.filter((nb) => !fused.has(nb.nid)).map((nb) => nb.nid));
 
       for (const nb of neighbors) {
         if (++edgesVisited > MAX_EXPANSION_EDGES) break;
@@ -808,7 +901,7 @@ export class VaultEngine {
           // Small tie-breaker boost only; never lets a weak match overtake a much stronger direct hit
           cur.graphBoost = Math.min(0.08, cur.graphBoost + seed.directScore * 0.05);
         } else {
-          const nbNote = getNoteByIdOrPath(this.vdb.db, nb.nid);
+          const nbNote = neighborNotes.get(nb.nid);
           // Enforce ALL caller filters (status, tags, normalized project, type, archived, superseded, system notes) AFTER expansion!
           if (!nbNote || !matchesNoteFilters(nbNote, filterOpts)) continue;
           const lex = lexicalCoverage(nbNote);
@@ -858,25 +951,35 @@ export class VaultEngine {
         : `HITS ${ranked.length}/${fused.size} | mode:${mode}${normProject ? ` proj:${normProject}` : ""}`,
     ];
 
+    const displayMarkers: SearchDisplayMarker[] = [];
     if (ranked.length === 0) {
       lines.push("No matching notes. Try broader terms or include_archived=true.");
     } else {
       ranked.forEach((hit, idx) => {
         const n = hit.note;
         const tags = n.tags.length > 0 ? ` [${n.tags.slice(0, 4).join(",")}]` : "";
+        const rankPrefix = `${idx + 1}. [${n.id}]`;
+        const marker: SearchDisplayMarker = { id: n.id, rankLine: lines.length, rankPrefix };
+        displayMarkers.push(marker);
         lines.push(
-          `${idx + 1}. [${n.id}] ${n.title} (${n.type}|~${n.tokenCount}t|rev:${n.rev}|${hit.matchSource}:${hit.score})${tags}`,
+          `${rankPrefix} ${n.title} (${n.type}|${n.status}|~${n.tokenCount}t|rev:${n.rev}|${hit.matchSource}:${hit.score})${tags}`,
         );
+        if (depth === "snippets" && hit.snippet && hit.snippet === n.tldr) {
+          marker.snippetLine = lines.length;
+          marker.snippetText = `   tldr: ${n.tldr}`;
+        }
         lines.push(`   tldr: ${n.tldr}`);
         if (depth === "snippets" && hit.snippet && hit.snippet !== n.tldr) {
-          lines.push(`   hit: ${hit.snippet}`);
+          marker.snippetLine = lines.length;
+          marker.snippetText = `   hit: ${hit.snippet}`;
+          lines.push(marker.snippetText);
         }
       });
       lines.push(`NEXT: vault_read(id, level="summary") or vault_read(ids=[...], level="summary")`);
     }
 
     if (mode === "hybrid" && !useVectors) lines[0] += " | vectors:disabled";
-    const bounded = truncateToTokenBudget(lines.join("\n"), maxTokens, "narrow query or lower limit");
+    const bounded = boundSearchDisplay(lines, displayMarkers, maxTokens);
     recordTelemetry(this.vdb.db, {
       tool: "vault_search",
       agent: opts.agent,
@@ -887,6 +990,8 @@ export class VaultEngine {
 
     return {
       text: bounded.text,
+      displayedHitIds: bounded.displayedHitIds,
+      displayedSnippetIds: bounded.displayedSnippetIds,
       hits: ranked,
       retrieval: { mode, vectors: useVectors, model: useVectors ? this.config.embeddingModel : null, graph: mode === "hybrid" },
       totalMatched: fused.size,
@@ -911,6 +1016,7 @@ export class VaultEngine {
       excludeIds: opts.excludeIds,
       limit: 5,
       agent: opts.agent,
+      learn: opts.learn,
     });
     // Budget all candidates together so semantic hits do not get appended
     // after an already-truncated brief, or counted as delivered when omitted.
@@ -972,7 +1078,9 @@ export class VaultEngine {
     const maxTokens = opts.maxTokens ?? this.config.defaultReadTokens;
 
     // 304 Delta cache short-circuit
-    if (opts.ifChangedSinceRev !== undefined && opts.ifChangedSinceRev === note.rev) {
+    const sameRev = opts.ifChangedSinceRev !== undefined && opts.ifChangedSinceRev === note.rev;
+    const hasSelector = level === "section" && (!!opts.lineRange || !!opts.sections?.length);
+    const unchanged = (): ReadResult => {
       const msg = `304 UNCHANGED [${note.id}] rev:${note.rev}`;
       const bounded = truncateToTokenBudget(msg, maxTokens);
       const served = bounded.keptTokens;
@@ -986,6 +1094,7 @@ export class VaultEngine {
       });
       return {
         status: "not_modified",
+        requestedRev: opts.ifChangedSinceRev,
         note,
         level,
         sections: [],
@@ -996,7 +1105,9 @@ export class VaultEngine {
         baselineTokens: note.tokenCount,
         truncated: bounded.truncated,
       };
-    }
+    };
+    if (sameRev && !hasSelector) return unchanged();
+    const revMismatch = opts.ifChangedSinceRev !== undefined && opts.ifChangedSinceRev > note.rev;
 
     const secRecords = getNoteSections(this.vdb.db, note.id);
     const linksOut = (
@@ -1015,6 +1126,9 @@ export class VaultEngine {
     const tagsLine = note.tags.length > 0 ? `tags: ${note.tags.join(", ")}` : "";
 
     let assembled = "";
+    let status: ReadResult["status"] = "ok";
+    let missingSections: string[] | undefined;
+    let notFoundReason: ReadResult["notFoundReason"];
     if (level === "meta") {
       assembled = [
         header,
@@ -1076,31 +1190,40 @@ export class VaultEngine {
           const allLines = parsed.rawContent.split("\n");
           const s = Math.max(1, startL);
           const e = Math.min(allLines.length, endL);
-          blocks.push(`LINES ${s}-${e}:`);
-          blocks.push(allLines.slice(s - 1, e).join("\n"));
+          if (s > e) {
+            status = "not_found";
+            notFoundReason = "LINE_RANGE_NOT_FOUND";
+            blocks.push(`No lines matched [${startL}-${endL}]. Available: 1-${allLines.length}.`);
+          } else {
+            blocks.push(`LINES ${s}-${e}:`);
+            blocks.push(allLines.slice(s - 1, e).join("\n"));
+          }
         } else if (opts.sections && opts.sections.length > 0) {
           const wanted = opts.sections.map((s) =>
             s.replace(/^#{1,6}\s+/, "").trim().toLowerCase(),
           );
-          const matched = parsed.sections.filter((sec) =>
-            wanted.some(
-              (w) =>
-                sec.heading.toLowerCase() === w ||
-                sec.headingPath.toLowerCase() === w ||
-                sec.heading.toLowerCase().includes(w),
-            ),
+          const matches = (sec: (typeof parsed.sections)[number], w: string) => !!w && (
+            sec.heading.toLowerCase() === w ||
+            sec.headingPath.toLowerCase() === w ||
+            sec.heading.toLowerCase().includes(w)
           );
-          if (matched.length === 0) {
+          const matched = parsed.sections.filter((sec) => wanted.some((w) => matches(sec, w)));
+          const missing = opts.sections.filter((_, i) => !parsed.sections.some((sec) => matches(sec, wanted[i]!)));
+          if (missing.length > 0) {
+            missingSections = missing;
+            status = matched.length > 0 ? "partial" : "not_found";
+            notFoundReason = "SECTION_NOT_FOUND";
+          }
+          for (const sec of matched) {
             blocks.push(
-              `No sections matched [${opts.sections.join(", ")}]. Available: ${parsed.sections.map((s) => s.heading).join(", ")}`,
+              `\n--- ${sec.headingPath} (L${sec.startLine}-${sec.endLine}, ~${sec.tokenCount}t) ---`,
             );
-          } else {
-            for (const sec of matched) {
-              blocks.push(
-                `\n--- ${sec.headingPath} (L${sec.startLine}-${sec.endLine}, ~${sec.tokenCount}t) ---`,
-              );
-              blocks.push(sec.body);
-            }
+            blocks.push(sec.body);
+          }
+          if (missing.length > 0) {
+            blocks.push(
+              `No sections matched [${missing.join(", ")}]. Available: ${parsed.sections.map((s) => s.heading).join(", ")}`,
+            );
           }
         } else {
           // Default L2 when no specific section given: first 2 sections
@@ -1113,6 +1236,12 @@ export class VaultEngine {
         // L3 full body
         assembled = `${header}\n${tagsLine ? `${tagsLine}\n` : ""}\n${parsed.body}`;
       }
+    }
+
+    if (sameRev && status === "ok") return unchanged();
+
+    if (revMismatch) {
+      assembled = `REV_MISMATCH [${note.id}] requested_rev:${opts.ifChangedSinceRev} > actual_rev:${note.rev}\n${assembled}`;
     }
 
     const bounded = truncateToTokenBudget(
@@ -1129,7 +1258,7 @@ export class VaultEngine {
       latencyMs: performance.now() - start,
     });
 
-    if (opts.learn !== false && opts.agent !== "web-ui") {
+    if (status !== "not_found" && opts.learn !== false && opts.agent !== "web-ui") {
       this.cognition.recordActivation(
         this.vdb,
         [note.id],
@@ -1139,7 +1268,11 @@ export class VaultEngine {
     }
 
     return {
-      status: "ok",
+      status,
+      ...(missingSections ? { missingSections } : {}),
+      ...(notFoundReason ? { notFoundReason } : {}),
+      ...(opts.ifChangedSinceRev !== undefined ? { requestedRev: opts.ifChangedSinceRev } : {}),
+      ...(revMismatch ? { revisionMismatch: true } : {}),
       note,
       level,
       sections: secRecords,
@@ -1517,7 +1650,7 @@ export class VaultEngine {
     try {
       const latest = this.vdb.db
         .prepare(
-          `SELECT status FROM verifications
+          `SELECT status FROM unresolved_verifications
            WHERE target_type = 'note' AND target_id = ?
            ORDER BY checked_at DESC, id DESC LIMIT 1`,
         )
@@ -1542,29 +1675,61 @@ export class VaultEngine {
     return queryKnowledgeGraph(this.vdb.db, opts);
   }
 
-  getStats(): VaultStats {
-    const allNotes = listAllNotes(this.vdb.db, { includeArchived: true });
+  getStats(project?: string): VaultStats {
+    const normProject = normalizeProjectSlug(project);
+    const rawNotes = listAllNotes(this.vdb.db, { includeArchived: true });
+    const allNotes = normProject
+      ? rawNotes.filter(
+          (n) =>
+            n.id !== "idx-master" &&
+            n.id !== "idx-facts" &&
+            normalizeProjectSlug(n.project) === normProject,
+        )
+      : rawNotes;
     const activeNotes = allNotes.filter((n) => !n.isArchived);
     const archivedNotes = allNotes.length - activeNotes.length;
 
-    const secRow = this.vdb.db
-      .prepare("SELECT COUNT(*) AS c FROM sections")
-      .get() as { c: number };
-    const edgeRow = this.vdb.db
-      .prepare("SELECT COUNT(*) AS c FROM links")
-      .get() as { c: number };
-    const danglingRow = this.vdb.db
-      .prepare("SELECT COUNT(*) AS c FROM links WHERE target_id IS NULL")
-      .get() as { c: number };
+    let sectionCount: number;
+    let edgeCount: number;
+    let danglingLinkCount: number;
+    if (normProject) {
+      const idsJson = JSON.stringify(allNotes.map((n) => n.id));
+      const secRow = this.vdb.db
+        .prepare("SELECT COUNT(*) AS c FROM sections WHERE note_id IN (SELECT value FROM json_each(?))")
+        .get(idsJson) as { c: number };
+      const edgeRow = this.vdb.db
+        .prepare("SELECT COUNT(*) AS c FROM links WHERE source_id IN (SELECT value FROM json_each(?))")
+        .get(idsJson) as { c: number };
+      const danglingRow = this.vdb.db
+        .prepare("SELECT COUNT(*) AS c FROM links WHERE source_id IN (SELECT value FROM json_each(?)) AND target_id IS NULL")
+        .get(idsJson) as { c: number };
+      sectionCount = Number(secRow.c ?? 0);
+      edgeCount = Number(edgeRow.c ?? 0);
+      danglingLinkCount = Number(danglingRow.c ?? 0);
+    } else {
+      const secRow = this.vdb.db
+        .prepare("SELECT COUNT(*) AS c FROM sections")
+        .get() as { c: number };
+      const edgeRow = this.vdb.db
+        .prepare("SELECT COUNT(*) AS c FROM links")
+        .get() as { c: number };
+      const danglingRow = this.vdb.db
+        .prepare("SELECT COUNT(*) AS c FROM links WHERE target_id IS NULL")
+        .get() as { c: number };
+      sectionCount = Number(secRow.c ?? 0);
+      edgeCount = Number(edgeRow.c ?? 0);
+      danglingLinkCount = Number(danglingRow.c ?? 0);
+    }
 
     const projMap = new Map<string, { count: number; latest: string; checkpoints: number }>();
     for (const n of activeNotes) {
-      if (!n.project) continue;
-      const cur = projMap.get(n.project) ?? { count: 0, latest: "", checkpoints: 0 };
+      const key = normProject ?? n.project;
+      if (!key) continue;
+      const cur = projMap.get(key) ?? { count: 0, latest: "", checkpoints: 0 };
       cur.count++;
       if (n.updatedAt > cur.latest) cur.latest = n.updatedAt;
       if (n.type === "checkpoint") cur.checkpoints++;
-      projMap.set(n.project, cur);
+      projMap.set(key, cur);
     }
 
     const dbSizeBytes =
@@ -1573,14 +1738,15 @@ export class VaultEngine {
         : 0;
 
     return {
+      project: normProject,
       vaultRoot: this.config.vaultRoot,
       dbPath: this.config.dbPath,
       dbSizeBytes,
       activeNotes: activeNotes.length,
       archivedNotes,
-      sectionCount: Number(secRow.c ?? 0),
-      edgeCount: Number(edgeRow.c ?? 0),
-      danglingLinkCount: Number(danglingRow.c ?? 0),
+      sectionCount,
+      edgeCount,
+      danglingLinkCount,
       projects: Array.from(projMap.entries())
         .map(([name, v]) => ({
           name,
@@ -1632,7 +1798,7 @@ export class VaultEngine {
     const dryRun = opts.dryRun ?? false;
 
     if (opts.action === "stats") {
-      return this.getStats() as unknown as Record<string, unknown>;
+      return this.getStats(opts.project) as unknown as Record<string, unknown>;
     }
 
     if (opts.action === "reindex") {
@@ -1655,10 +1821,11 @@ export class VaultEngine {
     }
 
     if (opts.action === "lint") {
-      const graph = this.graph({ maxNodes: 100 });
+      const normProject = normalizeProjectSlug(opts.project);
+      const graph = this.graph({ project: opts.project, maxNodes: 100 });
       const nowMs = Date.now();
       const staleCutoffMs = nowMs - this.config.compactAfterDays * 86_400_000;
-      const active = listAllNotes(this.vdb.db, { includeArchived: false });
+      const active = listAllNotes(this.vdb.db, { project: opts.project, includeArchived: false });
       const staleCheckpoints = active
         .filter((n) => n.type === "checkpoint" && Date.parse(n.updatedAt) < staleCutoffMs)
         .map((n) => n.id);
@@ -1668,6 +1835,7 @@ export class VaultEngine {
 
       return {
         action: "lint",
+        ...(normProject ? { project: normProject } : {}),
         danglingLinks: graph.danglingLinks,
         orphanNotes: graph.orphanIds,
         staleCheckpoints,

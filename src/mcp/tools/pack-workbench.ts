@@ -9,7 +9,7 @@ import {
 import {
   deleteWorkbenchItem,
   getWorkbenchItem,
-  grepRepoFiles,
+  grepRepoFilesAtRef,
   listRepoFiles,
   listWorkbenchItems,
   publishWorkbenchItem,
@@ -125,7 +125,7 @@ export function registerWorkbenchToolPack(ctx: ToolPackContext): void {
             limit: args.limit ?? 120,
           });
           const lines = [
-            `REPO_FILES ${res.repoRoot} | source:${res.source} | sha:${res.commitSha ?? "unknown"}${res.ref ? ` | ref:${res.ref}` : ""} | shown:${res.files.length}/${res.total}${res.truncated ? " (truncated)" : ""}`,
+            `REPO_FILES ${res.repoRoot} | source:${res.source} | sha:${res.commitSha ?? "unknown"}${res.ref ? ` | ref:${res.ref}` : ""} | coverage:${res.coverage} | shown:${res.files.length}/${res.total}${res.truncated ? " (truncated)" : ""}`,
             ...res.files.map(
               (f) => `- ${f.path} (${f.language}${f.lineCount ? `, ${f.lineCount}L` : ""}${f.hasContent ? ", cached" : ""})`,
             ),
@@ -160,27 +160,45 @@ export function registerWorkbenchToolPack(ctx: ToolPackContext): void {
             throw new Error(`vault_workbench(action="grep_files") requires query.`);
           }
           const limit = args.limit ?? 25;
-          const matches = grepRepoFiles(engine.vdb.db, {
+          const res = await grepRepoFilesAtRef(engine.vdb, {
             query: args.query,
             repoRoot: args.repo_root,
+            branch: args.branch,
+            commitSha: args.commit_sha,
             prefix: args.prefix,
             limit: limit + 1,
           });
-          const hits = matches.slice(0, limit);
-          const data = { count: hits.length, items: hits };
+          const hits = res.matches.slice(0, limit);
+          const data = {
+            repoRoot: res.repoRoot,
+            commitSha: res.commitSha,
+            ...(res.ref ? { ref: res.ref } : {}),
+            source: res.source,
+            coverage: res.coverage,
+            count: hits.length,
+            items: hits,
+          };
+          const headerSha = res.commitSha
+            ? ` | sha:${res.commitSha}`
+            : (() => {
+                const uniqueShas = Array.from(new Set(hits.map((h) => h.commitSha ?? "unknown")));
+                return uniqueShas.length === 1 && hits.length > 0 ? ` | sha:${uniqueShas[0]}` : "";
+              })();
+          const headerRef = res.ref ? ` | ref:${res.ref}` : "";
           if (hits.length === 0) {
+            const hint = res.ref
+              ? `no matches in the searched ${res.coverage} at ${res.commitSha ?? res.ref}.`
+              : `no matches in cached repo files. Run vault_code(action="index_repo") to cache repo files.`;
             return reply(
-              `GREP q="${args.query}" (0) — no matches in cached repo files. Run vault_code(action="index_repo") to cache repo files.`,
+              `GREP q="${args.query}" (0) | source:${res.source}${headerSha}${headerRef} | coverage:${res.coverage} — ${hint}`,
               data,
             );
           }
-          const uniqueShas = Array.from(new Set(hits.map((h) => h.commitSha ?? "unknown")));
-          const headerSha = uniqueShas.length === 1 ? ` | sha:${uniqueShas[0]}` : "";
           const lines = [
-            `GREP q="${args.query}" (${hits.length})${headerSha}`,
+            `GREP q="${args.query}" (${hits.length}) | source:${res.source}${headerSha}${headerRef} | coverage:${res.coverage}`,
             ...hits.map((h) => `- ${h.file}:${h.line} | sha:${h.commitSha ?? "unknown"} | ${h.snippet}`),
           ];
-          return reply(lines.join("\n"), data, { truncated: matches.length > limit });
+          return reply(lines.join("\n"), data, { truncated: res.matches.length > limit });
         }
 
         if (args.action === "publish") {

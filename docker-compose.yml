@@ -23,6 +23,14 @@ services:
       VAULT_PUBLIC_URL: ${VAULT_PUBLIC_URL:-}
       VAULT_ADMIN_PASSWORD: ${VAULT_ADMIN_PASSWORD:-}
       VAULT_OAUTH_SECRET: ${VAULT_OAUTH_SECRET:-}
+      # Optional exact socket peer IPs for trusted reverse proxies that sanitize X-Forwarded-For.
+      VAULT_TRUSTED_PROXY_IPS: ${VAULT_TRUSTED_PROXY_IPS:-}
+      # For MCP clients that consume structuredContent (opt-in; compatibility by default).
+      VAULT_JSON_WIRE_MODE: ${VAULT_JSON_WIRE_MODE:-}
+      # Default paginated categories; focused advertises core + router/help; full is legacy compatibility.
+      VAULT_TOOL_PROFILE: ${VAULT_TOOL_PROFILE:-}
+      # Optional: omit initialize guidance only for clients with their own agent instructions.
+      VAULT_CONNECT_GUIDANCE: ${VAULT_CONNECT_GUIDANCE:-}
       # Direct GitHub API sync for private repos (fine-grained PAT with Contents: Read)
       GITHUB_TOKEN: ${GITHUB_TOKEN:-}
       VAULT_GITHUB_TOKEN: ${VAULT_GITHUB_TOKEN:-}

@@ -8,7 +8,7 @@ tags:
   - mcp
   - tokens
   - api-design
-tldr: Cap MCP surface at 7 high-leverage tools (~1.6k tok schema) instead of 30+ granular CRUD tools.
+tldr: Historical seven-tool design now used as the core discovery page, with optional extended tools.
 created: 2026-12-29T16:42:44.044Z
 updated: 2026-12-29T16:42:44.044Z
 author: agent:antigravity
@@ -16,7 +16,7 @@ rev: 1
 ---
 
 ## Executive Summary
-- Every tool definition is paid on every conversational turn; cutting 30 tools to 7 saves ~8k tok/turn.
+- Historical v1 prioritized compact discovery. The current surface exposes seven core tools and a discoverable extension page; the model context cost depends on each client's loading and caching strategy.
 - Supports batch `vault_read(ids[])` to collapse N sequential tool roundtrips into 1.
 - Read-only tools carry MCP `readOnlyHint: true` and `idempotentHint: true` annotations.
 
@@ -24,4 +24,4 @@ rev: 1
 Part of [[prj-ai-brain]]. Keeps tool menu compact while routing static context through `vault://` MCP Resources.
 
 ## Guardrails
-Automated test asserts `estimateTokens(JSON.stringify(tools)) < 1700`.
+The historical schema budget applied to the seven-tool design, not the full extension catalog. Keep discovery and per-response budgets regression-tested.

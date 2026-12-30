@@ -7,7 +7,16 @@ import { slugify } from "../core/parser.js";
 import { applySecretPolicy, assertInsideVault, SecurityError } from "../core/security.js";
 import { estimateTokens, truncateToTokenBudget } from "../core/tokens.js";
 import type { SecretPolicy } from "../core/types.js";
-import { assertSafeIngestPath, resolveStoredRepoKey } from "./code-memory.js";
+import {
+  assertSafeIngestPath,
+  extractRequestedRef,
+  loadHistoricalRepoSnapshot,
+  resolveLocalGitRefSha,
+  resolveRepoRef,
+  resolveRemoteIngestedRefSha,
+  resolveStoredRepoKey,
+  type CodeSourceCoverage,
+} from "./code-memory.js";
 import type { VaultDatabase } from "./db.js";
 import {
   fetchGitHubFileContent,
@@ -27,6 +36,8 @@ const FULL_SHA_RE = /^[0-9a-f]{40}$/i;
 export interface RepoFileListing {
   repoRoot: string;
   source: "cache" | "github" | "git";
+  /** Listings from index/revision cache may omit non-indexed repository files. */
+  coverage: "indexed_subset" | "revision_cache" | "git_tree" | "github_tree";
   commitSha: string | null;
   ref?: string;
   files: Array<{
@@ -118,31 +129,6 @@ function getStoredCodeHead(db: DatabaseSync, repoKey: string): string | undefine
   return row?.value?.trim() || undefined;
 }
 
-function resolveLocalGitRefSha(repoDir: string, ref: string): string {
-  const clean = ref.trim();
-  if (!clean || clean.startsWith("-") || /[\0\r\n]/.test(clean)) {
-    throw new Error(`Invalid Git ref "${ref}" for repository "${repoDir}".`);
-  }
-  try {
-    const out = execFileSync("git", ["rev-parse", "--verify", `${clean}^{commit}`], {
-      cwd: repoDir,
-      encoding: "utf8",
-      timeout: 5_000,
-      stdio: ["ignore", "pipe", "pipe"],
-      windowsHide: true,
-    })
-      .trim()
-      .toLowerCase();
-    if (!FULL_SHA_RE.test(out)) {
-      throw new Error(`Git ref "${clean}" did not resolve to a commit SHA in "${repoDir}".`);
-    }
-    return out;
-  } catch (err) {
-    if (err instanceof Error && err.message.startsWith("Git ref ")) throw err;
-    throw new Error(`Git ref "${clean}" not found in "${repoDir}".`);
-  }
-}
-
 function readLocalGitFileAtSha(
   repoDir: string,
   sha: string,
@@ -221,38 +207,6 @@ function cacheFileRev(
              content = excluded.content`,
         )
         .run(repoKey, normSha, relPath, lang, hash, lineCount, nowIso, content);
-    });
-  } catch {
-    // non-fatal cache write
-  }
-}
-
-function cacheHeadFile(
-  vdb: VaultDatabase,
-  repoKey: string,
-  commitSha: string | null,
-  relPath: string,
-  content: string,
-): void {
-  const normSha = commitSha?.trim().toLowerCase() || null;
-  const nowIso = new Date().toISOString();
-  const lineCount = content.length === 0 ? 0 : content.split(/\r?\n/).length;
-  const hash = sha256(content);
-  const lang = detectLangFromPath(relPath);
-  try {
-    vdb.withTransaction(() => {
-      vdb.db
-        .prepare(
-          `INSERT INTO code_files (repo_root, rel_path, language, content_hash, line_count, indexed_at, content, commit_sha)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-           ON CONFLICT(repo_root, rel_path) DO UPDATE SET
-             content_hash = excluded.content_hash,
-             line_count = excluded.line_count,
-             indexed_at = excluded.indexed_at,
-             content = excluded.content,
-             commit_sha = excluded.commit_sha`,
-        )
-        .run(repoKey, relPath, lang, hash, lineCount, nowIso, content, normSha);
     });
   } catch {
     // non-fatal cache write
@@ -375,17 +329,10 @@ export async function listRepoFiles(
 
   const resolvedKey = resolveStoredRepoKey(db, opts?.repoRoot) ?? getDefaultIndexedRepo(db);
   const gh = ghFromArg ?? (resolvedKey ? parseGitHubRepo(resolvedKey) : null);
-  const storedHead = resolvedKey ? getStoredCodeHead(db, resolvedKey)?.toLowerCase() : undefined;
-
   const isLocal = Boolean(resolvedKey && path.isAbsolute(resolvedKey));
-  const canUseHeadCache =
-    !requestedRef ||
-    Boolean(
-      !isLocal &&
-        storedHead &&
-        FULL_SHA_RE.test(requestedRef) &&
-        requestedRef.toLowerCase() === storedHead,
-    );
+  // Explicit requests must never be treated as a full tree listing just
+  // because the requested SHA matches a potentially partial code index.
+  const canUseHeadCache = !requestedRef;
 
   if (resolvedKey && canUseHeadCache) {
     const likePrefix = prefix ? `${prefix.replace(/[\\%_]/g, (c) => `\\${c}`)}%` : null;
@@ -428,11 +375,15 @@ export async function listRepoFiles(
           : db.prepare("SELECT COUNT(*) AS cnt, COUNT(commit_sha) AS pinned FROM code_files WHERE repo_root = ?").get(resolvedKey)
       ) as { cnt: number; pinned: number };
 
-      const rowSha = slice.find((r) => r.commit_sha)?.commit_sha?.trim().toLowerCase() ?? null;
+      const shaRows = db.prepare(
+        `SELECT DISTINCT LOWER(commit_sha) AS sha FROM code_files WHERE repo_root = ?${likePrefix ? " AND rel_path LIKE ? ESCAPE '\\'" : ""}`,
+      ).all(resolvedKey, ...(likePrefix ? [likePrefix] : [])) as Array<{ sha: string | null }>;
+      const onlySha = shaRows.length === 1 ? shaRows[0]?.sha ?? null : null;
       return {
         repoRoot: resolvedKey,
         source: "cache",
-        commitSha: isLocal && countRow.pinned < countRow.cnt ? "working-tree" : storedHead ?? rowSha,
+        coverage: "indexed_subset",
+        commitSha: isLocal && (countRow.pinned < countRow.cnt || !onlySha) ? "working-tree" : onlySha,
         ref: requestedRef,
         files: slice.map((r) => ({
           path: r.rel_path,
@@ -452,6 +403,7 @@ export async function listRepoFiles(
     return {
       repoRoot: gh.canonicalUrl,
       source: "github",
+      coverage: "github_tree",
       commitSha: tree.commitSha,
       ref: tree.ref,
       files: tree.paths.map((p) => ({
@@ -460,7 +412,7 @@ export async function listRepoFiles(
         lineCount: 0,
         hasContent: false,
       })),
-      total: tree.paths.length,
+      total: tree.total,
       truncated: tree.truncated,
     };
   }
@@ -473,6 +425,7 @@ export async function listRepoFiles(
     return {
       repoRoot: resolvedKey,
       source: "git",
+      coverage: "git_tree",
       commitSha: resolvedSha,
       ref: requestedRef,
       files: listed.paths.map((p) => ({
@@ -486,66 +439,30 @@ export async function listRepoFiles(
     };
   }
 
-  // Remote-ingested repo with explicit ref: check code_file_revs (never fall back to different commit)
+  // Remote-ingested repository: validate the ref independent of the prefix,
+  // then list only rows which are demonstrably tied to that commit. A cache
+  // miss is not proof a file is absent from the source repository.
   if (resolvedKey && requestedRef) {
-    const normReq = requestedRef.toLowerCase();
+    const { commitSha, matchesStoredHead } = resolveRemoteIngestedRefSha(db, resolvedKey, requestedRef);
     const likePrefix = prefix ? `${prefix.replace(/[\\%_]/g, (c) => `\\${c}`)}%` : null;
-    const revRows = (
-      likePrefix
-        ? db
-            .prepare(
-              `SELECT rel_path, language, line_count, commit_sha
-               FROM code_file_revs
-               WHERE repo_root = ? AND LOWER(commit_sha) = ? AND rel_path LIKE ? ESCAPE '\\'
-               ORDER BY rel_path ASC
-               LIMIT ?`,
-            )
-            .all(resolvedKey, normReq, likePrefix, limit + 1)
-        : db
-            .prepare(
-              `SELECT rel_path, language, line_count, commit_sha
-               FROM code_file_revs
-               WHERE repo_root = ? AND LOWER(commit_sha) = ?
-               ORDER BY rel_path ASC
-               LIMIT ?`,
-            )
-            .all(resolvedKey, normReq, limit + 1)
-    ) as Array<{ rel_path: string; language: string; line_count: number; commit_sha: string }>;
-
-    if (revRows.length > 0) {
-      const truncated = revRows.length > limit;
-      const slice = revRows.slice(0, limit);
-      const countRow = (
-        likePrefix
-          ? db
-              .prepare(
-                "SELECT COUNT(*) AS cnt FROM code_file_revs WHERE repo_root = ? AND LOWER(commit_sha) = ? AND rel_path LIKE ? ESCAPE '\\'",
-              )
-              .get(resolvedKey, normReq, likePrefix)
-          : db
-              .prepare("SELECT COUNT(*) AS cnt FROM code_file_revs WHERE repo_root = ? AND LOWER(commit_sha) = ?")
-              .get(resolvedKey, normReq)
-      ) as { cnt: number };
-
-      return {
-        repoRoot: resolvedKey,
-        source: "cache",
-        commitSha: slice[0]?.commit_sha.toLowerCase() ?? normReq,
-        ref: requestedRef,
-        files: slice.map((r) => ({
-          path: r.rel_path,
-          language: r.language,
-          lineCount: r.line_count,
-          hasContent: true,
-        })),
-        total: countRow.cnt,
-        truncated,
-      };
-    }
-
-    throw new Error(
-      `Ref "${requestedRef}" not found in cached repository "${resolvedKey}". Pass a GitHub URL or index/ingest that commit first.`,
-    );
+    const table = matchesStoredHead ? "code_files" : "code_file_revs";
+    const where = `repo_root = ? AND LOWER(commit_sha) = ?${likePrefix ? " AND rel_path LIKE ? ESCAPE '\\'" : ""}`;
+    const params = [resolvedKey, commitSha, ...(likePrefix ? [likePrefix] : [])];
+    const rows = db.prepare(
+      `SELECT rel_path, language, line_count, content IS NOT NULL AS has_content FROM ${table}
+       WHERE ${where} ORDER BY rel_path ASC LIMIT ?`,
+    ).all(...params, limit) as Array<{ rel_path: string; language: string; line_count: number; has_content: number }>;
+    const total = (db.prepare(`SELECT COUNT(*) AS cnt FROM ${table} WHERE ${where}`).get(...params) as { cnt: number }).cnt;
+    return {
+      repoRoot: resolvedKey,
+      source: "cache",
+      coverage: matchesStoredHead ? "indexed_subset" : "revision_cache",
+      commitSha,
+      ref: requestedRef,
+      files: rows.map((r) => ({ path: r.rel_path, language: r.language, lineCount: r.line_count, hasContent: Boolean(r.has_content) })),
+      total,
+      truncated: total > limit,
+    };
   }
 
   throw new Error(
@@ -642,9 +559,9 @@ export async function readRepoFile(
       const headRow = db
         .prepare("SELECT content, commit_sha FROM code_files WHERE repo_root = ? AND rel_path = ? LIMIT 1")
         .get(repoKey, relPath) as { content: string | null; commit_sha: string | null } | undefined;
-      const rowSha = headRow?.commit_sha?.trim().toLowerCase() || storedHead;
+      const rowSha = headRow?.commit_sha?.trim().toLowerCase();
 
-      if (headRow?.content !== null && headRow?.content !== undefined && rowSha) {
+      if (headRow?.content !== null && headRow?.content !== undefined && rowSha && (!storedHead || rowSha === storedHead)) {
         rawContent = headRow.content;
         source = "cache";
         commitSha = rowSha;
@@ -677,9 +594,8 @@ export async function readRepoFile(
           commitSha = fetched.commitSha;
           resolvedRef = targetRef ?? fetched.ref;
           cacheFileRev(vdb, repoKey, commitSha, relPath, rawContent);
-          if (!storedHead || storedHead === commitSha) {
-            cacheHeadFile(vdb, repoKey, commitSha, relPath, rawContent);
-          }
+          // On-demand inspection is not an index operation: do not update
+          // code_files/hash/provenance without extracting symbols and imports.
         }
       }
     }
@@ -735,7 +651,7 @@ export async function readRepoFile(
   } else if (repoKey) {
     // Case C — Remotely ingested (non-GitHub, non-local-disk) repository
     if (requestedRef) {
-      const normReq = requestedRef.toLowerCase();
+      const { commitSha: normReq } = resolveRemoteIngestedRefSha(db, repoKey, requestedRef);
       const revRow = db
         .prepare(
           "SELECT content, commit_sha FROM code_file_revs WHERE repo_root = ? AND LOWER(commit_sha) = ? AND rel_path = ? LIMIT 1",
@@ -774,9 +690,7 @@ export async function readRepoFile(
         rawContent = headRow.content;
         source = "cache";
         commitSha =
-          headRow.commit_sha?.trim().toLowerCase() ||
-          getStoredCodeHead(db, repoKey)?.toLowerCase() ||
-          "unknown";
+          headRow.commit_sha?.trim().toLowerCase() || "unknown";
       } else {
         throw new Error(
           `File "${relPath}" is not cached in the Brain. Pass repo_root="https://github.com/owner/repo" or re-index the repo via vault_code.`,
@@ -856,16 +770,8 @@ export function grepRepoFiles(
     commit_sha: string | null;
   }>;
 
-  const headCache = new Map<string, string | null>();
-  const resolveRowSha = (r: { repo_root: string; commit_sha: string | null }): string | null => {
-    const own = r.commit_sha?.trim().toLowerCase();
-    if (own) return own;
-    if (path.isAbsolute(r.repo_root)) return null;
-    if (!headCache.has(r.repo_root)) {
-      headCache.set(r.repo_root, getStoredCodeHead(db, r.repo_root)?.toLowerCase() ?? null);
-    }
-    return headCache.get(r.repo_root) ?? null;
-  };
+  const resolveRowSha = (r: { commit_sha: string | null }): string | null =>
+    r.commit_sha?.trim().toLowerCase() || null;
 
   const matches: RepoGrepMatch[] = [];
   for (const r of rows) {
@@ -887,6 +793,303 @@ export function grepRepoFiles(
     }
   }
   return matches;
+}
+
+function formatGrepSnippet(rawLine: string): string {
+  const safeLine = applySecretPolicy(rawLine.trim(), "redact").content;
+  return safeLine.length > 180 ? `${safeLine.slice(0, 177)}…` : safeLine;
+}
+
+function grepTextRows(
+  rows: Array<{ relPath: string; content: string }>,
+  repoRoot: string,
+  commitSha: string,
+  needleLower: string,
+  limit: number,
+): RepoGrepMatch[] {
+  const matches: RepoGrepMatch[] = [];
+  for (const r of rows) {
+    const lines = r.content.split(/\r?\n/);
+    for (let i = 0; i < lines.length; i++) {
+      const lineText = lines[i] ?? "";
+      if (lineText.toLowerCase().includes(needleLower)) {
+        matches.push({
+          repoRoot,
+          file: r.relPath,
+          commitSha,
+          line: i + 1,
+          snippet: formatGrepSnippet(lineText),
+        });
+        if (matches.length >= limit) return matches;
+      }
+    }
+  }
+  return matches;
+}
+
+function grepLocalGitAtSha(
+  repoDir: string,
+  resolvedSha: string,
+  needle: string,
+  prefix: string,
+  limit: number,
+): RepoGrepMatch[] {
+  if (/[\0\r\n]/.test(needle)) return [];
+  if (prefix && (/[\0\r\n]/.test(prefix) || prefix.startsWith(":") || prefix.split("/").includes(".."))) {
+    throw new SecurityError("PATH_TRAVERSAL", `Rejected unsafe grep prefix "${prefix}".`);
+  }
+
+  const args = [
+    "grep",
+    "-n",
+    "-I",
+    "-F",
+    "-i",
+    "-z",
+    `--max-count=${limit}`,
+    "-e",
+    needle,
+    resolvedSha,
+    ...(prefix ? ["--", `${prefix.replace(/[\\*?[\]]/g, "\\$&")}*`] : []),
+  ];
+
+  let out = "";
+  try {
+    out = execFileSync("git", args, {
+      cwd: repoDir,
+      encoding: "utf8",
+      maxBuffer: 16 * 1024 * 1024,
+      timeout: 15_000,
+      stdio: ["ignore", "pipe", "pipe"],
+      windowsHide: true,
+    });
+  } catch (err) {
+    const status = (err as { status?: number }).status;
+    if (status === 1) return [];
+    throw err;
+  }
+
+  const shaPrefix = `${resolvedSha}:`;
+  const matches: RepoGrepMatch[] = [];
+  for (const rawLine of out.split(/\r?\n/)) {
+    if (!rawLine) continue;
+    const nulIdx = rawLine.indexOf("\0");
+    if (nulIdx < 0) continue;
+    let relPath = rawLine.slice(0, nulIdx);
+    if (relPath.startsWith(shaPrefix)) {
+      relPath = relPath.slice(shaPrefix.length);
+    }
+    if (prefix && !relPath.startsWith(prefix)) continue;
+
+    const rest = rawLine.slice(nulIdx + 1);
+    const m = /^(\d+)[:\0]([\s\S]*)$/.exec(rest);
+    if (!m?.[1]) continue;
+    const lineNum = Number.parseInt(m[1], 10);
+    if (!Number.isFinite(lineNum)) continue;
+
+    matches.push({
+      repoRoot: repoDir,
+      file: relPath,
+      commitSha: resolvedSha,
+      line: lineNum,
+      snippet: formatGrepSnippet(m[2] ?? ""),
+    });
+    if (matches.length >= limit) break;
+  }
+  return matches;
+}
+
+/**
+ * Commit-aware literal search across repository files.
+ * Fast-paths cached HEAD when no explicit ref is requested; strictly resolves and validates
+ * explicit branch/commit_sha/URL refs without ever falling back to main/HEAD.
+ */
+export async function grepRepoFilesAtRef(
+  vdb: VaultDatabase,
+  opts: {
+    query: string;
+    repoRoot?: string;
+    branch?: string;
+    commitSha?: string;
+    prefix?: string;
+    limit?: number;
+  },
+): Promise<{
+  repoRoot: string | null;
+  commitSha: string | null;
+  ref?: string;
+  source: "cache" | "git" | "github";
+  coverage: CodeSourceCoverage | "git_tree";
+  matches: RepoGrepMatch[];
+}> {
+  const needle = opts.query.trim();
+  const limit = Math.max(1, Math.min(60, opts.limit ?? 25));
+  const prefix = (opts.prefix ?? "")
+    .trim()
+    .replace(/\\/g, "/")
+    .replace(/^(?:\.\/|\/)+/, "");
+
+  const requestedRef = extractRequestedRef(opts.repoRoot, opts.branch, opts.commitSha);
+  if (!requestedRef) {
+    const matches = grepRepoFiles(vdb.db, {
+      query: needle,
+      repoRoot: opts.repoRoot,
+      prefix,
+      limit,
+    });
+    const repoRoot =
+      resolveStoredRepoKey(vdb.db, opts.repoRoot) ??
+      (matches.length > 0 && matches.every((m) => m.repoRoot === matches[0]!.repoRoot)
+        ? matches[0]!.repoRoot
+        : null);
+    const uniqueShas = Array.from(new Set(matches.map((m) => m.commitSha).filter(Boolean))) as string[];
+    const commitSha =
+      uniqueShas.length === 1 && matches.every((m) => Boolean(m.commitSha))
+        ? uniqueShas[0]!
+        : null;
+    return { repoRoot, commitSha, source: "cache", coverage: "indexed_subset", matches };
+  }
+
+  const resolved = await resolveRepoRef(vdb.db, {
+    repoRoot: opts.repoRoot,
+    branch: opts.branch,
+    commitSha: opts.commitSha,
+  });
+
+  if (!needle) {
+    return {
+      repoRoot: resolved.repoKey,
+      commitSha: resolved.commitSha,
+      ref: resolved.ref,
+      source: resolved.kind === "remote" ? "cache" : resolved.kind,
+      coverage: resolved.kind === "git" ? "git_tree" : resolved.kind === "remote" ? "revision_cache" : "bounded_snapshot",
+      matches: [],
+    };
+  }
+
+  const needleLower = needle.toLowerCase();
+
+  // Case A: Local Git repository — search exact commit tree directly, ignoring dirty working tree
+  if (resolved.kind === "git") {
+    const matches = grepLocalGitAtSha(resolved.repoKey, resolved.commitSha, needle, prefix, limit);
+    return {
+      repoRoot: resolved.repoKey,
+      commitSha: resolved.commitSha,
+      ref: resolved.ref,
+      source: "git",
+      coverage: "git_tree",
+      matches,
+    };
+  }
+
+  // Case B: GitHub repository
+  if (resolved.kind === "github") {
+    const snap = await loadHistoricalRepoSnapshot(vdb, { resolved });
+    const filtered = prefix ? snap.files.filter((f) => f.relPath.startsWith(prefix)) : snap.files;
+    const matches = grepTextRows(filtered, snap.repoRoot, snap.commitSha, needleLower, limit);
+    return {
+      repoRoot: snap.repoRoot,
+      commitSha: snap.commitSha,
+      ref: resolved.ref,
+      source: snap.source,
+      coverage: snap.coverage,
+      matches,
+    };
+  }
+
+  // Case C: Remotely ingested (non-GitHub, non-local) repository
+  const likeNeedle = `%${needleLower.replace(/[\\%_]/g, (c) => `\\${c}`)}%`;
+  const likePrefix = prefix ? `${prefix.replace(/[\\%_]/g, (c) => `\\${c}`)}%` : null;
+
+  if (resolved.matchesStoredHead) {
+    const headCount =
+      (
+        vdb.db
+          .prepare(
+            "SELECT COUNT(*) AS cnt FROM code_files WHERE repo_root = ? AND LOWER(commit_sha) = ? AND content IS NOT NULL",
+          )
+          .get(resolved.repoKey, resolved.commitSha) as { cnt: number } | undefined
+      )?.cnt ?? 0;
+    if (headCount > 0) {
+      const clauses = [
+        "repo_root = ?",
+        "LOWER(commit_sha) = ?",
+        "content IS NOT NULL",
+        "LOWER(content) LIKE ? ESCAPE '\\'",
+      ];
+      const params: Array<string | number> = [resolved.repoKey, resolved.commitSha, likeNeedle];
+      if (likePrefix) {
+        clauses.push("rel_path LIKE ? ESCAPE '\\'");
+        params.push(likePrefix);
+      }
+      const rows = vdb.db
+        .prepare(
+          `SELECT rel_path, content
+           FROM code_files
+           WHERE ${clauses.join(" AND ")}
+           ORDER BY rel_path ASC
+           LIMIT 100`,
+        )
+        .all(...params) as Array<{ rel_path: string; content: string }>;
+      const matches = grepTextRows(
+        rows.map((r) => ({ relPath: r.rel_path, content: r.content })),
+        resolved.repoKey,
+        resolved.commitSha,
+        needleLower,
+        limit,
+      );
+      return {
+        repoRoot: resolved.repoKey,
+        commitSha: resolved.commitSha,
+        ref: resolved.ref,
+        source: "cache",
+        coverage: "indexed_subset",
+        matches,
+      };
+    }
+  }
+
+  const revCount =
+    (
+      vdb.db
+        .prepare("SELECT COUNT(*) AS cnt FROM code_file_revs WHERE repo_root = ? AND LOWER(commit_sha) = ?")
+        .get(resolved.repoKey, resolved.commitSha) as { cnt: number } | undefined
+    )?.cnt ?? 0;
+  if (revCount === 0) {
+    throw new Error(`Ref "${resolved.ref}" not found for repository "${resolved.repoKey}".`);
+  }
+
+  const clauses = ["repo_root = ?", "LOWER(commit_sha) = ?", "LOWER(content) LIKE ? ESCAPE '\\'"];
+  const params: Array<string | number> = [resolved.repoKey, resolved.commitSha, likeNeedle];
+  if (likePrefix) {
+    clauses.push("rel_path LIKE ? ESCAPE '\\'");
+    params.push(likePrefix);
+  }
+  const revRows = vdb.db
+    .prepare(
+      `SELECT rel_path, content
+       FROM code_file_revs
+       WHERE ${clauses.join(" AND ")}
+       ORDER BY rel_path ASC
+       LIMIT 100`,
+    )
+    .all(...params) as Array<{ rel_path: string; content: string }>;
+
+  const matches = grepTextRows(
+    revRows.map((r) => ({ relPath: r.rel_path, content: r.content })),
+    resolved.repoKey,
+    resolved.commitSha,
+    needleLower,
+    limit,
+  );
+  return {
+    repoRoot: resolved.repoKey,
+    commitSha: resolved.commitSha,
+    ref: resolved.ref,
+    source: "cache",
+    coverage: "revision_cache",
+    matches,
+  };
 }
 
 interface RawWorkbenchRow {

@@ -47,14 +47,24 @@ async function discoverTools(client: Client) {
   expect(direct.isError).not.toBe(true);
   expect(direct.content).toMatchObject([{ type: "text", text: expect.stringContaining("NEXT_TASKS") }]);
 
-  const next = await client.listTools({ cursor: first.nextCursor });
-  expect(next.tools).toHaveLength(18);
-  expect(next.nextCursor).toBeUndefined();
-  return [...first.tools, ...next.tools];
+  const tools = [...first.tools];
+  const cursors = new Set<string>();
+  let cursor = first.nextCursor;
+  while (cursor) {
+    expect(cursors.has(cursor)).toBe(false);
+    cursors.add(cursor);
+    const next = await client.listTools({ cursor });
+    expect(next.tools.length).toBeGreaterThan(0);
+    expect(next.tools.length).toBeLessThanOrEqual(5);
+    tools.push(...next.tools);
+    cursor = next.nextCursor;
+  }
+  expect(new Set(tools.map((tool) => tool.name)).size).toBe(tools.length);
+  return tools;
 }
 
 describe("MCP Protocol Surface (Tools, Resources, Prompts)", () => {
-  it("pages 7 core and 18 extended tools within the combined schema budget and completes the MCP loop", async () => {
+  it("pages the original 7 core and categorized extension tools, preserves legacy schemas, and completes the MCP loop", async () => {
     vi.stubEnv("VAULT_TOOL_PROFILE", undefined);
     const engine = makeTempVault();
     const server = createVaultMcpServer(engine);
@@ -68,37 +78,23 @@ describe("MCP Protocol Surface (Tools, Resources, Prompts)", () => {
       await expect(client.listTools({ cursor: "unknown" })).rejects.toMatchObject({ code: -32602 });
       const invalid = await client.callTool({ name: "vault_task", arguments: { action: "invalid" } });
       expect(invalid.isError).toBe(true);
-      expect(tools.map((t) => t.name).sort()).toEqual([
-        "vault_brief",
-        "vault_checkpoint",
-        "vault_code",
-        "vault_collab",
-        "vault_crawl",
-        "vault_diff",
-        "vault_evolve",
-        "vault_fact",
-        "vault_graph",
-        "vault_maintain",
-        "vault_merge",
-        "vault_patch",
-        "vault_path",
-        "vault_pin",
-        "vault_projects",
-        "vault_read",
-        "vault_related",
-        "vault_scratchpad",
-        "vault_search",
-        "vault_stash",
-        "vault_task",
-        "vault_timeline",
-        "vault_verify",
-        "vault_workbench",
-        "vault_write",
-      ]);
-
-      // Guard against MCP tool-schema bloat & OpenAI/ChatGPT strict JSON Schema rejection across ALL 25 tools
-      const schemaTokens = estimateTokens(JSON.stringify(tools));
-      expect(schemaTokens).toBeLessThan(7800);
+      const legacyNames = [
+        "vault_brief", "vault_checkpoint", "vault_code", "vault_collab", "vault_crawl",
+        "vault_diff", "vault_evolve", "vault_fact", "vault_graph", "vault_maintain",
+        "vault_merge", "vault_patch", "vault_path", "vault_pin", "vault_projects",
+        "vault_read", "vault_related", "vault_scratchpad", "vault_search", "vault_stash",
+        "vault_task", "vault_timeline", "vault_verify", "vault_workbench", "vault_write",
+      ];
+      expect(tools.map((t) => t.name)).toEqual(expect.arrayContaining([...legacyNames, "vault_tools", "vault_tool_help"]));
+      const legacy = tools.filter((t) => legacyNames.includes(t.name));
+      // Preserve the established schema cost and exact input validation contract
+      // for all 25 original tools while paginating new, opt-in extensions.
+      expect(estimateTokens(JSON.stringify(legacy))).toBeLessThan(7800);
+      const { createHash } = await import("node:crypto");
+      const legacySchemas = legacy.map(({ name, inputSchema }) => ({ name, inputSchema }))
+        .sort((a, b) => a.name.localeCompare(b.name));
+      expect(createHash("sha256").update(JSON.stringify(legacySchemas)).digest("hex"))
+        .toBe("9f9f3d321cde331762c4d696b0e68123697748e31276dff7bae503ff5f0b235a");
       const assertOpenAiSafeSchema = (node: unknown) => {
         if (!node || typeof node !== "object") return;
         const obj = node as Record<string, unknown>;
@@ -349,7 +345,7 @@ describe("MCP Protocol Surface (Tools, Resources, Prompts)", () => {
         if (!profile) return await discoverTools(client);
         const result = await client.listTools();
         expect(result.nextCursor).toBeUndefined();
-        expect(result.tools).toHaveLength(25);
+        expect(result.tools.length).toBeGreaterThanOrEqual(27);
         return result.tools;
       } finally {
         await client.close();
@@ -358,7 +354,8 @@ describe("MCP Protocol Surface (Tools, Resources, Prompts)", () => {
     };
     try {
       const paged = await list(undefined);
-      expect(await list("full")).toEqual(paged);
+      const sortTools = <T extends { name: string }>(tools: T[]) => [...tools].sort((a, b) => a.name.localeCompare(b.name));
+      expect(sortTools(await list("full"))).toEqual(sortTools(paged));
     } finally {
       engine.close();
     }
@@ -470,7 +467,8 @@ describe("Live Bundled Stdio Child Process & Real-Time External Edit Watcher", (
 
     try {
       const tools = await discoverTools(client);
-      expect(new Set(tools.map((tool) => tool.name)).size).toBe(25);
+      expect(new Set(tools.map((tool) => tool.name)).size).toBe(tools.length);
+      expect(tools.length).toBeGreaterThanOrEqual(27);
       const w1 = await client.callTool({
         name: "vault_write",
         arguments: {
@@ -647,7 +645,8 @@ describe("ChatGPT Cloud OAuth 2.1 (PKCE + DCR + Refresh) & Bearer Auth", () => {
       );
       try {
         const tools = await discoverTools(client);
-        expect(new Set(tools.map((tool) => tool.name)).size).toBe(25);
+        expect(new Set(tools.map((tool) => tool.name)).size).toBe(tools.length);
+        expect(tools.length).toBeGreaterThanOrEqual(27);
       } finally {
         await client.close();
       }

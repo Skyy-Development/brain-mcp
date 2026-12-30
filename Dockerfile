@@ -11,6 +11,15 @@ COPY tsconfig.json tsup.config.ts ./
 COPY src ./src
 RUN pnpm run build
 
+# Opt-in deployment gate. Production builds skip this independent stage.
+FROM builder AS validation
+RUN apt-get update && apt-get install -y --no-install-recommends git python3 \
+    && rm -rf /var/lib/apt/lists/*
+COPY vitest.config.ts ./
+COPY tests ./tests
+COPY deploy/auto-update.py ./deploy/auto-update.py
+CMD ["sh", "-ec", "pnpm run typecheck && pnpm exec vitest run --maxWorkers=2 && python3 -m unittest discover -s tests -p test_auto_update.py"]
+
 FROM node:24-bookworm-slim AS runtime
 WORKDIR /app
 
